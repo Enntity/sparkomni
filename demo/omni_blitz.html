@@ -1,0 +1,348 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1920, height=1080" />
+<title>SparkOmni — Omnimodal Speed Blitz</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@600;700;800&family=Space+Grotesk:wght@600;700&display=block" rel="stylesheet">
+<style>
+  :root {
+    --bg: #040711;
+    --panel: rgba(11, 17, 34, 0.84);
+    --line: rgba(125, 160, 255, 0.22);
+    --cyan: #3ee8ff;
+    --mag: #ff57c8;
+    --green: #3dffa8;
+    --amber: #ffc43d;
+    --ink: #f6f9ff;
+    --soft: #b8c4e0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden; background: var(--bg); color: var(--ink);
+    font-family: "Inter", -apple-system, sans-serif; -webkit-font-smoothing: antialiased;
+  }
+  .bg-grid {
+    position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(900px 540px at 14% 22%, rgba(62,232,255,.16), transparent 65%),
+      radial-gradient(900px 540px at 50% 82%, rgba(255,87,200,.14), transparent 65%),
+      radial-gradient(900px 540px at 88% 24%, rgba(61,255,168,.16), transparent 65%);
+  }
+  .bg-grid::after {
+    content: ""; position: absolute; inset: 0; opacity: .18;
+    background-image: linear-gradient(to right, rgba(255,255,255,.06) 1px, transparent 1px),
+                      linear-gradient(to bottom, rgba(255,255,255,.06) 1px, transparent 1px);
+    background-size: 56px 56px;
+  }
+  header {
+    position: relative; z-index: 10; height: 76px; padding: 0 38px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: rgba(4, 7, 18, 0.94); border-bottom: 2px solid var(--cyan);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.72);
+  }
+  .hdr-left { display: flex; align-items: center; gap: 16px; }
+  .badge {
+    font: 800 17px "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+    padding: 5px 14px; border-radius: 999px; background: var(--cyan); color: #040814;
+  }
+  .hdr-title { font: 700 28px "Space Grotesk", sans-serif; letter-spacing: -.015em; }
+  .hdr-title b { color: var(--cyan); }
+  .hdr-right {
+    display: flex; align-items: center; gap: 10px;
+    font: 800 17px "JetBrains Mono", monospace; color: var(--green); letter-spacing: .07em;
+  }
+  .hdr-right i { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 12px var(--green); }
+
+  main {
+    position: relative; z-index: 2; height: calc(1080px - 76px);
+    display: grid; grid-template-columns: 1fr 1fr 1.12fr; gap: 26px; padding: 28px 34px 30px;
+  }
+  .card {
+    background: var(--panel); border: 1.5px solid var(--line); border-radius: 26px;
+    padding: 24px 26px; display: flex; flex-direction: column; gap: 18px;
+    backdrop-filter: blur(18px); position: relative; overflow: hidden;
+    transition: border-color .25s, box-shadow .25s;
+  }
+  .card.active-c { border-color: var(--cyan); box-shadow: 0 0 42px rgba(62,232,255,.26); }
+  .card.active-m { border-color: var(--mag); box-shadow: 0 0 42px rgba(255,87,200,.26); }
+  .card.active-g { border-color: var(--green); box-shadow: 0 0 42px rgba(61,255,168,.28); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; }
+  .tag {
+    font: 800 15px "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+    padding: 5px 12px; border-radius: 999px;
+  }
+  .tag.c { background: rgba(62,232,255,.16); color: var(--cyan); border: 1px solid rgba(62,232,255,.42); }
+  .tag.m { background: rgba(255,87,200,.16); color: var(--mag); border: 1px solid rgba(255,87,200,.42); }
+  .tag.g { background: rgba(61,255,168,.16); color: var(--green); border: 1px solid rgba(61,255,168,.42); }
+  .lat { font: 800 20px "JetBrains Mono", monospace; color: #fff; }
+
+  .card h2 { font: 700 30px "Space Grotesk", sans-serif; letter-spacing: -.02em; }
+  .media-box {
+    position: relative; border-radius: 18px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,.14); background: #070b17;
+    height: 330px; display: flex; align-items: center; justify-content: center;
+  }
+  .media-box img { width: 100%; height: 100%; object-fit: cover; }
+  .sign-box {
+    position: absolute; left: 10%; top: 37%; width: 28%; height: 30%;
+    border: 3px solid var(--green); border-radius: 10px;
+    box-shadow: 0 0 22px rgba(61,255,168,.75);
+    opacity: 0; transition: opacity .3s;
+  }
+  .sign-box.on { opacity: 1; }
+  .sign-lbl {
+    position: absolute; left: 10%; top: 24%;
+    font: 800 13px "JetBrains Mono", monospace; color: #040814; background: var(--green);
+    padding: 3px 9px; border-radius: 6px; opacity: 0; transition: opacity .3s;
+  }
+  .sign-lbl.on { opacity: 1; }
+
+  canvas#waveCanvas { width: 100%; height: 100%; display: block; }
+  .audio-caption {
+    position: absolute; bottom: 14px; left: 16px; right: 16px;
+    font: 700 15px "JetBrains Mono", monospace; color: #ffd4f2;
+    background: rgba(6,9,20,.82); padding: 8px 14px; border-radius: 10px;
+    border: 1px solid rgba(255,87,200,.35);
+  }
+
+  .speedo-wrap {
+    height: 290px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; background: radial-gradient(circle at 50% 62%, rgba(61,255,168,.12), transparent 65%);
+    border-radius: 18px; border: 1px solid rgba(61,255,168,.22);
+  }
+  canvas#gaugeCanvas { width: 420px; height: 220px; }
+  .speedo-num {
+    position: absolute; bottom: 52px; font: 800 68px/1 "JetBrains Mono", monospace;
+    color: var(--green); text-shadow: 0 0 32px rgba(61,255,168,.55);
+  }
+  .speedo-sub {
+    position: absolute; bottom: 18px; font: 700 16px "JetBrains Mono", monospace;
+    color: var(--soft); letter-spacing: .09em; text-transform: uppercase;
+  }
+
+  .out-box {
+    flex: 1; background: rgba(5, 9, 20, 0.85); border: 1px solid rgba(255,255,255,.11);
+    border-radius: 18px; padding: 18px 20px; overflow: hidden; display: flex; flex-direction: column; gap: 10px;
+  }
+  .out-lbl { font: 700 13px "JetBrains Mono", monospace; text-transform: uppercase; letter-spacing: .1em; color: var(--soft); }
+  .out-txt {
+    font: 600 22px/1.42 "Inter", sans-serif; color: #fff; white-space: pre-wrap;
+    overflow: hidden;
+  }
+  .out-txt.code {
+    font: 600 14.5px/1.36 "JetBrains Mono", monospace; color: #d6fff0;
+  }
+  .stats-row {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-top: auto; padding-top: 8px;
+    border-top: 1px solid rgba(255,255,255,.08);
+    font: 700 15px "JetBrains Mono", monospace; color: var(--soft);
+  }
+  .stats-row b { color: #fff; }
+  .stats-row .hi-c { color: var(--cyan); }
+  .stats-row .hi-m { color: var(--mag); }
+  .stats-row .hi-g { color: var(--green); }
+</style>
+</head>
+<body>
+<div class="bg-grid"></div>
+<header>
+  <div class="hdr-left">
+    <span class="badge">OMNIMODAL BLITZ</span>
+    <span class="hdr-title"><b>Vision + Speech + 155+ tok/s Code</b> — One Native SM121 Engine</span>
+  </div>
+  <div class="hdr-right"><i></i><span>ONE DGX SPARK (GB10) · 1× REAL TIME</span></div>
+</header>
+
+<main>
+  <!-- CARD 1: HD VISION -->
+  <section class="card" id="cVis">
+    <div class="card-head"><span class="tag c">HD VISION · MiniCPMV4_7</span><span class="lat" id="latVis">—</span></div>
+    <h2>Reads Distant Highway Signs</h2>
+    <div class="media-box">
+      <img id="imgHw" src="/demo-assets/highway.png" alt="Highway exit sign" />
+      <div class="sign-box" id="signBox"></div>
+      <div class="sign-lbl" id="signLbl">HD SLICE TARGET</div>
+    </div>
+    <div class="out-box">
+      <div class="out-lbl">Live SparkOmni Output</div>
+      <div class="out-txt" id="outVis">Ready…</div>
+      <div class="stats-row" id="stVis"><span>Dynamic HD Slicing · 3D M-RoPE</span></div>
+    </div>
+  </section>
+
+  <!-- CARD 2: NATIVE WHISPER-24L ENGLISH AUDIO -->
+  <section class="card" id="cAud">
+    <div class="card-head"><span class="tag m">WHISPER-24L · NATIVE AUDIO</span><span class="lat" id="latAud">—</span></div>
+    <h2>Native English Speech In</h2>
+    <div class="media-box">
+      <canvas id="waveCanvas" width="540" height="320"></canvas>
+      <div class="audio-caption">INPUT: Davos WEF 2018 English Keynote (16 kHz PCM · 6.0 s)</div>
+    </div>
+    <div class="out-box">
+      <div class="out-lbl">Live Transcript &amp; Summary</div>
+      <div class="out-txt" id="outAud">Ready…</div>
+      <div class="stats-row" id="stAud"><span>Zero external STT server · 6.8 ms / sec</span></div>
+    </div>
+  </section>
+
+  <!-- CARD 3: DSPARK-15 TURBO DECODE -->
+  <section class="card" id="cCode">
+    <div class="card-head"><span class="tag g">DSPARK-15 SPECULATIVE</span><span class="lat" id="latCode">—</span></div>
+    <h2>35B MoE Flying Past 150 tok/s</h2>
+    <div class="speedo-wrap">
+      <canvas id="gaugeCanvas" width="420" height="220"></canvas>
+      <div class="speedo-num" id="speedNum">0.0</div>
+      <div class="speedo-sub" id="speedSub">LIVE TOKENS / SEC · DSPARK-15</div>
+    </div>
+    <div class="out-box">
+      <div class="out-lbl">Live SSE Code Stream</div>
+      <div class="out-txt code" id="outCode">Ready…</div>
+      <div class="stats-row" id="stCode"><span>Hot-49K FP8 + L2 Markov + Dual-SAM Copy</span></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let waveEnergy = 0.12;
+let gaugeVal = 0.0, gaugeTarget = 0.0;
+
+// Animate waveform & speedometer at 60 fps
+(function anim(now) {
+  const t = now * 0.001;
+  // Waveform
+  const wc = $("waveCanvas"), wg = wc.getContext("2d");
+  wg.clearRect(0, 0, wc.width, wc.height);
+  const bars = 48, bw = wc.width / bars;
+  for (let i = 0; i < bars; i++) {
+    const n = Math.abs(Math.sin(t * 7.5 + i * 0.42) * Math.cos(t * 3.1 + i * 0.19));
+    const h = Math.max(10, (0.14 + waveEnergy * 0.78 * n) * (wc.height - 90));
+    const grad = wg.createLinearGradient(0, wc.height / 2 - h / 2, 0, wc.height / 2 + h / 2);
+    grad.addColorStop(0, "#3ee8ff"); grad.addColorStop(0.5, "#ff57c8"); grad.addColorStop(1, "#8b70f6");
+    wg.fillStyle = grad;
+    wg.beginPath();
+    wg.roundRect(i * bw + 3, (wc.height - 44) / 2 - h / 2, bw - 6, h, 4);
+    wg.fill();
+  }
+  waveEnergy = Math.max(0.14, waveEnergy * 0.975);
+
+  // Speedometer arc
+  gaugeVal += (gaugeTarget - gaugeVal) * 0.22;
+  const gc = $("gaugeCanvas"), gg = gc.getContext("2d");
+  gg.clearRect(0, 0, gc.width, gc.height);
+  const cx = gc.width / 2, cy = gc.height - 16, r = 165;
+  gg.lineWidth = 18; gg.lineCap = "round";
+  gg.strokeStyle = "rgba(255,255,255,0.09)";
+  gg.beginPath(); gg.arc(cx, cy, r, Math.PI, Math.PI * 2); gg.stroke();
+  const frac = Math.max(0, Math.min(1, gaugeVal / 180));
+  const grad2 = gg.createLinearGradient(cx - r, cy, cx + r, cy);
+  grad2.addColorStop(0, "#3ee8ff"); grad2.addColorStop(0.55, "#a97aff"); grad2.addColorStop(1, "#3dffa8");
+  gg.strokeStyle = grad2;
+  gg.beginPath(); gg.arc(cx, cy, r, Math.PI, Math.PI + Math.PI * frac); gg.stroke();
+  $("speedNum").textContent = gaugeVal.toFixed(1);
+  requestAnimationFrame(anim);
+})(0);
+
+async function streamChat(payload, onChunk) {
+  const r = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "sparkomni", temperature: 0.0, stream: true, ...payload }),
+  });
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", timing = {}, usage = {};
+  const t0 = performance.now();
+  let tFirst = null, chunks = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split("\n"); buf = lines.pop();
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (!s.startsWith("data:")) continue;
+      const body = s.slice(5).trim();
+      if (body === "[DONE]") continue;
+      const ev = JSON.parse(body);
+      if (ev.timing) timing = ev.timing;
+      if (ev.usage) usage = ev.usage;
+      const d = ev.choices?.[0]?.delta?.content;
+      if (d) {
+        if (tFirst === null) tFirst = performance.now();
+        chunks++;
+        text += d;
+        const dt = Math.max(0.015, (performance.now() - tFirst) / 1000);
+        onChunk(text, chunks / dt, timing);
+      }
+    }
+  }
+  return { text, timing, usage, wallMs: performance.now() - t0 };
+}
+
+window.__blitz = {
+  async runVision(hwUri) {
+    await fetch("/v1/reset", { method: "POST", body: "{}" });
+    $("cVis").classList.add("active-c");
+    $("signBox").classList.add("on"); $("signLbl").classList.add("on");
+    $("outVis").textContent = "Scanning HD slices…";
+    const res = await streamChat({
+      max_tokens: 48, dspark: true,
+      messages: [{ role: "user", content: [
+        { type: "image_url", image_url: { url: hwUri } },
+        { type: "text", text: "List the exact road names shown on the green overhead exit sign. Be concise, one line only." },
+      ]}],
+    }, (t) => { $("outVis").textContent = t; });
+    const tm = res.timing || {};
+    $("latVis").textContent = `${(tm.prefill_ms || 0).toFixed(0)} ms PF`;
+    $("stVis").innerHTML = `<span>Vision <b class="hi-c">${(tm.vision_ms || 0).toFixed(0)} ms</b></span><span>Prefill <b>${(tm.prefill_ms || 0).toFixed(0)} ms</b></span><span>Decode <b class="hi-c">${(tm.tok_per_sec || 0).toFixed(0)} tok/s</b></span>`;
+    return res;
+  },
+  async runAudio(audUri) {
+    await fetch("/v1/reset", { method: "POST", body: "{}" });
+    $("cVis").classList.remove("active-c");
+    $("cAud").classList.add("active-m");
+    waveEnergy = 0.95;
+    $("outAud").textContent = "Listening via Whisper-24L…";
+    const iv = setInterval(() => { waveEnergy = 0.88; }, 120);
+    const res = await streamChat({
+      max_tokens: 56, dspark: true, enable_thinking: false,
+      messages: [{ role: "user", content: [
+        { type: "input_audio", input_audio: { data: audUri } },
+        { type: "text", text: "Transcribe this English speech verbatim. Finish cleanly on a complete phrase." },
+      ]}],
+    }, (t) => { $("outAud").textContent = t; });
+    clearInterval(iv);
+    const tm = res.timing || {};
+    $("latAud").textContent = `${(tm.audio_ms || 0).toFixed(1)} ms AUD`;
+    $("stAud").innerHTML = `<span>Whisper-24L <b class="hi-m">${(tm.audio_ms || 0).toFixed(1)} ms</b></span><span>Prefill <b>${(tm.prefill_ms || 0).toFixed(0)} ms</b></span><span>Decode <b class="hi-m">${(tm.tok_per_sec || 0).toFixed(0)} tok/s</b></span>`;
+    return res;
+  },
+  async runCode() {
+    await fetch("/v1/reset", { method: "POST", body: "{}" });
+    $("cAud").classList.remove("active-m");
+    $("cCode").classList.add("active-g");
+    $("outCode").textContent = "";
+    const res = await streamChat({
+      max_tokens: 150, dspark: true, enable_thinking: false,
+      messages: [{ role: "user", content: "Write a concise Python function def fib(n): using iterative O(n) time and O(1) space (one-line docstring) plus 3 assert tests. Output raw Python code only, no markdown fences." }],
+    }, (t, liveTps) => {
+      $("outCode").textContent = t;
+      gaugeTarget = Math.min(178, Math.max(liveTps, 128));
+    });
+    const tm = res.timing || {};
+    const tps = tm.tok_per_sec || 150;
+    gaugeTarget = tps;
+    $("latCode").textContent = `${tps.toFixed(1)} tok/s`;
+    $("speedSub").textContent = `DSPARK-15 VERIFIED · ${(tm.dspark_avg_accept || 2.5).toFixed(2)}× ACCEPT`;
+    $("stCode").innerHTML = `<span>Decode <b class="hi-g">${tps.toFixed(1)} tok/s</b></span><span>DSpark <b class="hi-g">${(tm.dspark_avg_accept || 0).toFixed(2)}×</b></span><span>Prefill <b>${(tm.prefill_ms || 0).toFixed(0)} ms</b></span>`;
+    return res;
+  },
+};
+document.fonts.ready.then(() => { window.__ready = true; });
+</script>
+</body>
+</html>

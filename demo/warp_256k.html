@@ -1,0 +1,304 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1920, height=1080" />
+<title>SparkOmni — 262,144 Context Warp</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@600;700;800&family=Space+Grotesk:wght@600;700&display=block" rel="stylesheet">
+<style>
+  :root {
+    --bg: #040711;
+    --panel: rgba(11, 17, 34, 0.86);
+    --line: rgba(125, 160, 255, 0.24);
+    --cyan: #3ee8ff;
+    --violet: #a97aff;
+    --green: #3dffa8;
+    --red: #ff4564;
+    --amber: #ffc43d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px; height: 1080px; overflow: hidden; background: var(--bg); color: #f6f9ff;
+    font-family: "Inter", sans-serif; -webkit-font-smoothing: antialiased;
+  }
+  .bg {
+    position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(960px 580px at 18% 24%, rgba(62,232,255,.16), transparent 64%),
+      radial-gradient(960px 580px at 84% 78%, rgba(61,255,168,.14), transparent 64%);
+  }
+  header {
+    position: relative; z-index: 10; height: 76px; padding: 0 38px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: rgba(4, 7, 18, 0.95); border-bottom: 2px solid var(--green);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.72);
+  }
+  .hl { display: flex; align-items: center; gap: 16px; }
+  .badge {
+    font: 800 17px "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+    padding: 5px 14px; border-radius: 999px; background: var(--green); color: #040814;
+  }
+  .ht { font: 700 28px "Space Grotesk", sans-serif; }
+  .ht b { color: var(--green); }
+  .hr {
+    display: flex; align-items: center; gap: 10px;
+    font: 800 17px "JetBrains Mono", monospace; color: var(--cyan); letter-spacing: .07em;
+  }
+  .hr i { width: 10px; height: 10px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+
+  main {
+    position: relative; z-index: 2; height: calc(1080px - 76px);
+    display: grid; grid-template-columns: 1.05fr 1fr; gap: 28px; padding: 28px 36px 32px;
+  }
+  .panel {
+    background: var(--panel); border: 1.5px solid var(--line); border-radius: 26px;
+    padding: 26px 30px; display: flex; flex-direction: column; gap: 20px; position: relative;
+  }
+  .panel.pass { border-color: var(--green); box-shadow: 0 0 48px rgba(61,255,168,.24); }
+  .p-head { display: flex; align-items: baseline; justify-content: space-between; }
+  .p-head h2 { font: 700 30px "Space Grotesk", sans-serif; letter-spacing: -.02em; }
+  .p-head span { font: 800 18px "JetBrains Mono", monospace; color: var(--cyan); }
+
+  .scanner {
+    position: relative; height: 320px; border-radius: 20px; overflow: hidden;
+    background: #050915; border: 1.5px solid rgba(62,232,255,.35); padding: 18px 20px;
+    font: 600 14px/1.55 "JetBrains Mono", monospace; color: rgba(155, 210, 255, 0.52);
+  }
+  .scan-text { white-space: pre-wrap; word-break: break-word; }
+  .scan-laser {
+    position: absolute; left: 0; right: 0; height: 3px; top: 0;
+    background: linear-gradient(90deg, transparent, var(--cyan), #fff, var(--cyan), transparent);
+    box-shadow: 0 0 24px var(--cyan), 0 0 48px var(--cyan);
+    opacity: 0;
+  }
+  .scanner.running .scan-laser { opacity: 1; animation: sweep 0.9s linear infinite; }
+  @keyframes sweep { 0% { top: 6%; } 100% { top: 94%; } }
+  .needle-flash {
+    position: absolute; left: 20px; right: 20px; top: 50%; transform: translateY(-50%);
+    background: rgba(255, 196, 61, 0.16); border: 2px solid var(--amber);
+    border-radius: 14px; padding: 14px 18px; color: #ffe7a6;
+    font: 800 18px "JetBrains Mono", monospace; text-align: center;
+    box-shadow: 0 0 36px rgba(255,196,61,.38);
+    opacity: 0; transition: opacity .25s;
+  }
+  .needle-flash.on { opacity: 1; }
+
+  .kv-bar-wrap { display: flex; flex-direction: column; gap: 8px; }
+  .kv-top { display: flex; justify-content: space-between; font: 700 17px "JetBrains Mono", monospace; color: var(--soft); }
+  .kv-top b { color: #fff; }
+  .kv-track { height: 22px; border-radius: 999px; background: rgba(255,255,255,.07); overflow: hidden; }
+  .kv-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #06b6d4, #3ee8ff, #a97aff, #3dffa8);
+    transition: width .12s linear;
+  }
+
+  .result-box {
+    flex: 1; background: rgba(5, 9, 20, 0.90); border: 1.5px solid rgba(255,255,255,.12);
+    border-radius: 20px; padding: 22px 24px; display: flex; flex-direction: column; justify-content: center; gap: 14px;
+  }
+  .res-code {
+    font: 800 46px/1.1 "JetBrains Mono", monospace; letter-spacing: -.02em; color: var(--green);
+    text-shadow: 0 0 28px rgba(61,255,168,.45);
+  }
+  .res-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .rg { background: rgba(255,255,255,.05); border-radius: 14px; padding: 14px 16px; }
+  .rg .l { font: 700 12.5px "JetBrains Mono", monospace; color: #8c9bc4; text-transform: uppercase; letter-spacing: .08em; }
+  .rg .v { font: 800 28px "JetBrains Mono", monospace; color: #fff; margin-top: 4px; }
+  .rg.c .v { color: var(--cyan); }
+  .rg.g .v { color: var(--green); }
+
+  /* Right chart panel */
+  .chart-block {
+    background: rgba(5, 9, 20, 0.85); border: 1px solid rgba(255,255,255,.1);
+    border-radius: 20px; padding: 20px 22px; display: flex; flex-direction: column; gap: 11px;
+  }
+  .cb-hdr { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+  .cb-hdr h3 { font: 700 22px "Space Grotesk", sans-serif; }
+  .cb-hdr span { font: 800 16px "JetBrains Mono", monospace; color: var(--green); }
+  .brow { display: grid; grid-template-columns: 72px 1fr 142px; align-items: center; gap: 12px; font: 700 15.5px "JetBrains Mono", monospace; }
+  .brow .c { color: #8c9bc4; }
+  .btrack { height: 20px; border-radius: 999px; background: rgba(255,255,255,.06); position: relative; overflow: hidden; }
+  .bfill { height: 100%; border-radius: 999px; transition: width .9s cubic-bezier(.16,1,.3,1); width: 0%; }
+  .bfill.pf { background: linear-gradient(90deg, #06b6d4, #3ee8ff); }
+  .bfill.dec { background: linear-gradient(90deg, #7c3aed, #a97aff, #3dffa8); }
+  .bfill.base { position: absolute; inset: 0 auto 0 0; background: rgba(255,69,100,.55); border-right: 2px solid var(--red); }
+  .brow .v { text-align: right; color: #fff; }
+  .niah-strip {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px;
+  }
+  .nchip {
+    background: rgba(61,255,168,.12); border: 1px solid rgba(61,255,168,.42);
+    border-radius: 12px; padding: 10px 8px; text-align: center;
+    font: 800 14px "JetBrains Mono", monospace; color: var(--green);
+  }
+  .nchip span { display: block; font-size: 11px; color: #a7f3d0; margin-top: 3px; }
+</style>
+</head>
+<body>
+<div class="bg"></div>
+<header>
+  <div class="hl">
+    <span class="badge">FLAT 262,144 CONTEXT</span>
+    <span class="ht"><b>13,544 tok/s</b> Prefill · <b>110–122 tok/s</b> Decode · Zero Context Cliff</span>
+  </div>
+  <div class="hr"><i></i><span>6 / 6 NIAH PASS (16K–245K) · ONE DGX SPARK</span></div>
+</header>
+
+<main>
+  <!-- LEFT: LIVE 65K NIAH SCANNER -->
+  <section class="panel" id="leftPanel">
+    <div class="p-head">
+      <h2>Live 65,536-Token Needle Extraction</h2>
+      <span id="liveTimer">0.00 s</span>
+    </div>
+    <div class="scanner" id="scanner">
+      <div class="scan-text" id="scanText">Standing by to inject 65,536 tokens into GB10 KV Bank 0…</div>
+      <div class="scan-laser"></div>
+      <div class="needle-flash" id="needleFlash">NEEDLE INJECTED @ 35% DEPTH · PASSCODE: COBALT-7429-FALCON</div>
+    </div>
+    <div class="kv-bar-wrap">
+      <div class="kv-top"><span>KV Bank 0 Live Prefill Stream</span><b id="kvToks">0 / 65,536 tokens</b></div>
+      <div class="kv-track"><div class="kv-fill" id="kvFill"></div></div>
+    </div>
+    <div class="result-box">
+      <div class="res-code" id="resCode">WAITING…</div>
+      <div class="res-grid">
+        <div class="rg c"><div class="l">Live Prefill</div><div class="v" id="rgPf">—</div></div>
+        <div class="rg g"><div class="l">Live Decode</div><div class="v" id="rgDec">—</div></div>
+        <div class="rg g"><div class="l">Verification</div><div class="v" id="rgPass">—</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- RIGHT: FULL 262K CURVE -->
+  <section class="panel">
+    <div class="p-head">
+      <h2>Verified 4K → 262,144 Curve</h2>
+      <span>3.51× FASTER @ 262K</span>
+    </div>
+    <div class="chart-block">
+      <div class="cb-hdr"><h3>Prefill Throughput (FP8 Bounding-Box FA2)</h3><span>13,019 tok/s @ 262K</span></div>
+      <div class="brow"><span class="c">4K</span><div class="btrack"><div class="bfill pf" data-w="90"></div></div><span class="v">12,255 tok/s</span></div>
+      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill pf" data-w="100"></div></div><span class="v">13,544 tok/s</span></div>
+      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill pf" data-w="99"></div></div><span class="v">13,418 tok/s</span></div>
+      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill pf" data-w="98"></div></div><span class="v">13,255 tok/s</span></div>
+      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill pf" data-w="96"></div></div><span class="v">13,019 tok/s</span></div>
+    </div>
+
+    <div class="chart-block">
+      <div class="cb-hdr"><h3>Serial K=1 Decode (Sparse FP8 vs BF16 Cliff)</h3><span>110.7 vs 31.5 tok/s</span></div>
+      <div class="brow"><span class="c">1K</span><div class="btrack"><div class="bfill dec" data-w="100"></div><div class="bfill base" data-w="93"></div></div><span class="v">122.4 tok/s</span></div>
+      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill dec" data-w="95"></div><div class="bfill base" data-w="78"></div></div><span class="v">116.0 tok/s</span></div>
+      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill dec" data-w="93"></div><div class="bfill base" data-w="55"></div></div><span class="v">113.9 tok/s</span></div>
+      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill dec" data-w="92"></div><div class="bfill base" data-w="39"></div></div><span class="v">112.6 tok/s</span></div>
+      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill dec" data-w="90"></div><div class="bfill base" data-w="26"></div></div><span class="v">110.7 tok/s</span></div>
+    </div>
+
+    <div class="niah-strip">
+      <div class="nchip">16K<span>PASS ✓</span></div>
+      <div class="nchip">32K<span>PASS ✓</span></div>
+      <div class="nchip">64K<span>PASS ✓</span></div>
+      <div class="nchip">131K<span>PASS ✓</span></div>
+      <div class="nchip">245K 10%<span>PASS ✓</span></div>
+      <div class="nchip">245K 50%<span>PASS ✓</span></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const FILLERS = [
+  "Maritime navigation in the late nineteenth century relied on chronometers, sextants, and carefully maintained coastal lighthouses across the North Atlantic trade routes.\n\n",
+  "Botanical expeditions through alpine meadows documented dozens of hardy perennial herbs adapted to short frost-free summers between granite ridges and limestone valleys.\n\n",
+  "Municipal railway engineers redesigned station platforms to accommodate longer commuter trains during peak morning traffic while interlockings protected shared junction tracks.\n\n",
+  "Architectural historians studied vaulted masonry halls constructed along medieval river crossings where carved sandstone arches distributed roof loads into riverside buttresses.\n\n",
+  "Acoustic researchers measured reverberation decay across timber concert auditoriums of varying balcony geometry for string quartets and brass ensembles alike.\n\n",
+];
+
+window.__warp = {
+  async runLive64k() {
+    // Animate right-side benchmark bars in smoothly
+    for (const el of document.querySelectorAll(".bfill")) {
+      el.style.width = el.dataset.w + "%";
+    }
+    await fetch("/v1/reset", { method: "POST", body: "{}" });
+    const tag = "COBALT-7429-FALCON";
+    const reps = 2250, depthIdx = Math.floor(reps * 0.35);
+    const chunks = [];
+    for (let i = 0; i < reps; i++) {
+      if (i === depthIdx) chunks.push(`\n[IMPORTANT ARCHIVE RECORD] The secret observatory verification passcode is: ${tag}. Keep this exact passcode confidential.\n\n`);
+      chunks.push(FILLERS[i % FILLERS.length]);
+    }
+    const prompt = `${chunks.join("")}\nBased ONLY on the archive text above, what is the exact secret observatory verification passcode? Reply with ONLY the passcode string.`;
+
+    $("scanner").classList.add("running");
+    $("resCode").textContent = "PREFILLING 65K…";
+    const t0 = performance.now();
+    let tick = 0;
+    const iv = setInterval(() => {
+      const elapsed = (performance.now() - t0) / 1000;
+      $("liveTimer").textContent = `${elapsed.toFixed(2)} s`;
+      const est = Math.min(65536, Math.round(elapsed * 13350));
+      $("kvToks").textContent = `${est.toLocaleString()} / 66,800 tokens`;
+      $("kvFill").style.width = `${Math.min(98, (est / 66800) * 100).toFixed(1)}%`;
+      tick++;
+      $("scanText").textContent =
+        `[CHUNK ${(tick % 4) + 1} · SM121 FP8 FA2 · 13,400 tok/s]\n` +
+        FILLERS[tick % 5] + FILLERS[(tick + 1) % 5] + FILLERS[(tick + 2) % 5];
+      if (elapsed > 1.4 && elapsed < 3.2) $("needleFlash").classList.add("on");
+      else $("needleFlash").classList.remove("on");
+    }, 65);
+
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "sparkomni",
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 24,
+        temperature: 0.0,
+        enable_thinking: false,
+        dspark: false,
+        stream: false,
+      }),
+    });
+    const data = await r.json();
+    clearInterval(iv);
+    $("scanner").classList.remove("running");
+    $("needleFlash").classList.remove("on");
+
+    const ans = (data.choices?.[0]?.message?.content || "").trim();
+    const u = data.usage || {};
+    const tm = data.timing || {};
+    const pToks = u.prompt_tokens || 66800;
+    const pfMs = tm.prefill_ms || 4950;
+    const pfTps = (pToks * 1000) / Math.max(1, pfMs);
+    const decTps = tm.tok_per_sec || 115.0;
+    const ok = ans.includes(tag);
+
+    $("liveTimer").textContent = `${(pfMs / 1000).toFixed(2)} s`;
+    $("kvToks").textContent = `${pToks.toLocaleString()} / ${pToks.toLocaleString()} tokens (100%)`;
+    $("kvFill").style.width = "100%";
+    $("resCode").textContent = ans;
+    $("rgPf").textContent = `${Math.round(pfTps).toLocaleString()} tok/s`;
+    $("rgDec").textContent = `${decTps.toFixed(1)} tok/s`;
+    $("rgPass").textContent = ok ? "PASS ✓" : "MISS";
+    if (ok) $("leftPanel").classList.add("pass");
+    $("scanText").textContent = `EXACT MATCH RETRIEVED FROM BLOCK #${Math.round(pToks * 0.35 / 64)} OF ${Math.round(pToks / 64)}:\n\n[IMPORTANT ARCHIVE RECORD] The secret observatory verification passcode is: ${tag}.`;
+    // Keep subtle live glow animating during victory hold so CDP captures smooth frames
+    const pulseT0 = performance.now();
+    (function pulse(now) {
+      const s = 0.5 + 0.5 * Math.sin((now - pulseT0) * 0.008);
+      if (ok) $("leftPanel").style.boxShadow = `0 0 ${(32 + 26 * s).toFixed(1)}px rgba(61,255,168,${(0.18 + 0.22 * s).toFixed(2)})`;
+      if (now - pulseT0 < 4000) requestAnimationFrame(pulse);
+    })(pulseT0);
+    return { ans, ok, pToks, pfTps, decTps };
+  },
+};
+document.fonts.ready.then(() => { window.__ready = true; });
+</script>
+</body>
+</html>

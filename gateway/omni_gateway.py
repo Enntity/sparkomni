@@ -41,6 +41,9 @@ def make_handler(backend_url: str, token2wav_url: Optional[str], web_dir: str, d
     backend_port = backend_parsed.port or (443 if backend_parsed.scheme == "https" else 80)
     web_root = os.path.realpath(web_dir)
     demo_root = os.path.realpath(demo_dir) if demo_dir and os.path.isdir(demo_dir) else None
+    demo_pages_root = os.path.realpath(os.path.join(web_root, "..", "demo"))
+    if not os.path.isdir(demo_pages_root):
+        demo_pages_root = None
 
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -153,6 +156,10 @@ def make_handler(backend_url: str, token2wav_url: Optional[str], web_dir: str, d
 
             if demo_root and path.startswith("/demo-assets/"):
                 if self._serve_file(demo_root, path[len("/demo-assets/"):]):
+                    return
+
+            if demo_pages_root and path.startswith("/demo/"):
+                if self._serve_file(demo_pages_root, path[len("/demo/"):]):
                     return
 
             if self._serve_file(web_root, path):

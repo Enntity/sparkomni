@@ -33,9 +33,9 @@ Zero TensorRT. Zero CUTLASS. Zero Python in the inference hot path. Every number
   - `Token2Wav` 24 kHz causal vocoder: **`173.1 ms`** / 4.0 s speech (**`23.1×` real time**)
 
 <p align="center">
-  <img src="docs/assets/demo-vision.gif" alt="Live HD dynamic-slice vision reading distant highway signs, native Whisper-24L speech transcription, and 140+ tok/s DSpark-15 code generation." width="48%">
+  <img src="docs/assets/demo-vision.gif" alt="Live Omnimodal Blitz: HD dynamic-slice vision reading distant highway signs, native Whisper-24L English speech transcription, and 155+ tok/s DSpark-15 code generation." width="48%">
   &nbsp;
-  <img src="docs/assets/demo-256k.gif" alt="Live 245,000-token Needle-in-a-Haystack benchmark at 13,000+ tok/s prefill and 110 tok/s flat decode in the SparkOmni Studio UI." width="48%">
+  <img src="docs/assets/demo-256k.gif" alt="Live 65K Needle-in-a-Haystack extraction at 13,300+ tok/s prefill and 119 tok/s decode alongside the verified flat 4K-to-262,144 context curve." width="48%">
 </p>
 
 ## Quickstart (DGX Spark / GB10)

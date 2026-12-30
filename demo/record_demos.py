@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Record LIVE 1080p SparkOmni demos against a running GB10 Glitter + Token2Wav stack
-and assemble the release WOW video + README GIFs.
+"""Record the 50-second, 100% English, high-pizazz SparkOmni launch cut & README GIFs
+LIVE against a running GB10 Glitter SM121 + 24 kHz English Token2Wav stack.
 
-Usage:
     /Users/jmac/miniconda3/bin/python demo/record_demos.py --base http://127.0.0.1:18080
 
-Requires:
-  - Live SparkOmni gateway (`omni_gateway.py` -> `glitter serve-sparkomni` + `token2wav`)
-  - Local sample media in `demo/out/assets/` (omni_duplex1.mp4, highway.png, user_audio.wav)
-  - Python Playwright + Google Chrome (or Chromium) + ffmpeg + numpy
+Zero static intro — starts at 0.0 s in pure live motion:
+  0.0 - 12.5 s : Live English Full-Duplex (Skiing video + real 24 kHz English voice + mid-sentence barge-in)
+ 12.5 - 23.0 s : Live Omnimodal Speed Blitz (HD Sign OCR + Whisper-24L Davos Speech + 155+ tok/s DSpark-15)
+ 23.0 - 33.5 s : Watching a Sci-Fi Film Live (Tears of Steel battle · real-time MiniCPMV4_7 frame reasoning)
+ 33.5 - 42.5 s : Flat 262,144 Context Warp (Live 65K NIAH @ 13.4K tok/s prefill & 115+ tok/s decode)
+ 42.5 - 47.8 s : 2x2 Quad-Screen Climax (All 4 Live Modalities Firing Simultaneously on One DGX Spark)
+ 47.8 - 52.0 s : Razor-Sharp 4.2 s Outro Card (github.com/Enntity/sparkomni)
+
+Audio:
+  Uses real studio soundtrack (sparkscore/demo/out/wow-soundtrack.wav or --music PATH),
+  smoothly ducked under the live English dialogue + 24 kHz Token2Wav voice in Act I,
+  mastered to -14 LUFS stereo AAC 48 kHz.
 """
 
 from __future__ import annotations
@@ -18,7 +25,6 @@ import argparse
 import asyncio
 import base64
 import json
-import math
 import pathlib
 import shutil
 import subprocess
@@ -34,6 +40,7 @@ ROOT = HERE.parent
 OUT = HERE / "out"
 MEDIA = OUT / "assets"
 DOCS_ASSETS = ROOT / "docs" / "assets"
+DEFAULT_MUSIC = ROOT.parent / "sparkscore" / "demo" / "out" / "wow-soundtrack.wav"
 FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 FFPROBE = FFMPEG.replace("ffmpeg", "ffprobe")
 FPS = 30
@@ -44,55 +51,52 @@ ENCODE = [
     "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart",
 ]
 
-OVERLAY_JS = r"""
+DUPLEX_OVERLAY_JS = r"""
 (() => {
   if (window.__ov) return;
+  const lk = document.createElement("link");
+  lk.rel = "stylesheet";
+  lk.href = "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700;800&family=Space+Grotesk:wght@700&display=block";
+  document.head.appendChild(lk);
   const st = document.createElement("style");
   st.textContent = `
-    #ov-banner {
-      position: fixed; left: 50%; bottom: 102px; transform: translateX(-50%) translateY(14px);
-      z-index: 90; max-width: 1180px; padding: 13px 24px; border-radius: 18px;
-      background: rgba(8, 12, 22, 0.86); border: 1px solid rgba(34, 211, 238, 0.36);
-      backdrop-filter: blur(22px); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-      display: flex; align-items: baseline; gap: 15px; opacity: 0;
-      transition: opacity .28s ease, transform .28s ease; pointer-events: none;
+    #ov-top {
+      position: fixed; left: 50%; top: 144px; transform: translateX(-50%); z-index: 90;
+      display: flex; align-items: center; gap: 14px; padding: 10px 26px; border-radius: 999px;
+      background: rgba(5, 9, 22, 0.92); border: 2px solid #3ee8ff;
+      box-shadow: 0 0 36px rgba(0,0,0,.85), 0 0 26px rgba(62,232,255,.35);
+      white-space: nowrap; opacity: 0; transition: opacity .22s ease; pointer-events: none;
     }
-    #ov-banner.on { opacity: 1; transform: translateX(-50%) translateY(0); }
-    #ov-banner.top { bottom: auto; top: 148px; }
-    #ov-banner .k {
-      font: 700 13px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .1em;
-      text-transform: uppercase; color: #22d3ee; white-space: nowrap;
-      padding: 4px 10px; border-radius: 99px; background: rgba(34,211,238,.14);
-      border: 1px solid rgba(34,211,238,.32);
+    #ov-top.on { opacity: 1; }
+    #ov-top.barge { border-color: #ff4564; box-shadow: 0 0 38px rgba(255,69,100,.55); }
+    #ov-top .b {
+      font: 800 15px "JetBrains Mono", monospace; letter-spacing: .1em; text-transform: uppercase;
+      padding: 4px 12px; border-radius: 999px; background: #3ee8ff; color: #040814;
     }
-    #ov-banner .t { font: 500 18.5px/1.32 "Inter", -apple-system, sans-serif; color: #f4f7fc; }
+    #ov-top.barge .b { background: #ff4564; color: #fff; }
+    #ov-top .t { font: 700 22px "Space Grotesk", sans-serif; color: #f6f9ff; }
     #ov-live {
       position: fixed; top: 18px; left: 320px; z-index: 90;
-      display: inline-flex; align-items: center; gap: 9px;
-      padding: 7px 14px; border-radius: 99px;
-      background: rgba(8, 12, 22, 0.78); border: 1px solid rgba(52, 211, 153, 0.38);
-      font: 600 12px ui-monospace, "SF Mono", Menlo, monospace; color: #d1fae5;
-      letter-spacing: .06em; pointer-events: none;
+      display: inline-flex; align-items: center; gap: 9px; padding: 7px 14px; border-radius: 999px;
+      background: rgba(5, 9, 22, 0.84); border: 1.5px solid rgba(61,255,168,.48);
+      font: 800 13px "JetBrains Mono", monospace; color: #d1fae5; letter-spacing: .07em;
+      pointer-events: none;
     }
-    #ov-live i {
-      width: 8px; height: 8px; border-radius: 50%; background: #34d399;
-      box-shadow: 0 0 10px #34d399;
-    }
-    .chat-scroll { padding-bottom: 120px !important; }
+    #ov-live i { width: 8px; height: 8px; border-radius: 50%; background: #3dffa8; box-shadow: 0 0 10px #3dffa8; }
   `;
   document.head.appendChild(st);
   const el = document.createElement("div");
-  el.id = "ov-banner";
-  el.innerHTML = '<span class="k"></span><span class="t"></span>';
+  el.id = "ov-top";
+  el.innerHTML = '<span class="b"></span><span class="t"></span>';
   document.body.appendChild(el);
-  const live = document.createElement("div");
-  live.id = "ov-live";
-  live.innerHTML = '<i></i><span>LIVE · ONE DGX SPARK (GB10) · 1× REAL TIME</span>';
-  document.body.appendChild(live);
+  const lv = document.createElement("div");
+  lv.id = "ov-live";
+  lv.innerHTML = '<i></i><span>ONE DGX SPARK (GB10) · 1× REAL TIME</span>';
+  document.body.appendChild(lv);
   window.__ov = {
-    caption(kicker, text, top = false) {
-      el.classList.toggle("top", !!top);
-      el.querySelector(".k").textContent = kicker;
+    set(badge, text, isBarge = false) {
+      el.classList.toggle("barge", !!isBarge);
+      el.querySelector(".b").textContent = badge;
       el.querySelector(".t").textContent = text;
       el.classList.add("on");
     },
@@ -101,8 +105,86 @@ OVERLAY_JS = r"""
 })();
 """
 
+PACK_HTML = """<!doctype html>
+<html><head><meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@600;700;800&family=JetBrains+Mono:wght@700;800&family=Space+Grotesk:wght@700&display=block" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: transparent; font-family: "Inter", sans-serif; color: #fff; -webkit-font-smoothing: antialiased; }
+  .quad-ov { position: relative; width: 1920px; height: 1080px; }
+  .qh { position: absolute; left: 0; right: 0; top: 538px; height: 4px; background: linear-gradient(90deg, #3ee8ff, #a97aff, #ff57c8); box-shadow: 0 0 18px rgba(62,232,255,.75); }
+  .qv { position: absolute; top: 0; bottom: 0; left: 958px; width: 4px; background: linear-gradient(180deg, #3ee8ff, #a97aff, #ff57c8); box-shadow: 0 0 18px rgba(62,232,255,.75); }
+  .qt { position: absolute; font: 800 19px "JetBrains Mono", monospace; letter-spacing: .07em; text-transform: uppercase;
+        padding: 9px 18px; border-radius: 12px; background: rgba(5, 9, 22, 0.92); border: 1.5px solid rgba(62,232,255,.58); }
+  .qt b { color: #3ee8ff; }
+  .qt.g b { color: #3dffa8; }
+  .qt.m b { color: #ff57c8; }
+  .qt.v b { color: #a97aff; }
+  .qc {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    background: rgba(5, 9, 22, 0.95); border: 2.5px solid #3ee8ff; border-radius: 28px;
+    padding: 24px 50px; text-align: center; box-shadow: 0 0 64px rgba(62,232,255,.45), 0 24px 60px rgba(0,0,0,.92);
+  }
+  .qc .t { font: 700 52px "Space Grotesk", sans-serif; letter-spacing: -.02em; }
+  .qc .t span { color: #3ee8ff; }
+  .qc .s { font: 800 19px "JetBrains Mono", monospace; color: #3dffa8; margin-top: 8px; letter-spacing: .09em; text-transform: uppercase; }
+  .outro {
+    width: 1920px; height: 1080px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+    background:
+      radial-gradient(1100px 620px at 22% 18%, rgba(62, 232, 255, 0.20), transparent 62%),
+      radial-gradient(1050px 640px at 78% 82%, rgba(169, 122, 255, 0.22), transparent 62%),
+      #040712;
+  }
+  .outro .k { font: 800 22px "JetBrains Mono", monospace; letter-spacing: .18em; text-transform: uppercase; color: #3ee8ff; margin-bottom: 22px; }
+  .outro h1 {
+    font: 700 136px "Space Grotesk", sans-serif; letter-spacing: -.035em; line-height: 1;
+    background: linear-gradient(135deg, #ffffff 12%, #bfefff 55%, #b494ff 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .outro .sub { font: 600 40px "Space Grotesk", sans-serif; color: #f4f7ff; margin-top: 24px; }
+  .outro .sub b { color: #3dffa8; }
+  .outro .row { display: flex; gap: 26px; margin-top: 50px; }
+  .outro .box {
+    background: rgba(14, 20, 44, 0.90); border: 1.5px solid rgba(130, 156, 255, 0.36);
+    border-radius: 22px; padding: 24px 36px; min-width: 330px;
+  }
+  .outro .box .v { font: 700 54px "Space Grotesk", sans-serif; }
+  .outro .box .l { font: 700 16px "JetBrains Mono", monospace; text-transform: uppercase; letter-spacing: .09em; color: #95a4d4; margin-top: 8px; }
+  .outro .url { margin-top: 52px; font: 800 36px "JetBrains Mono", monospace; color: #3ee8ff; letter-spacing: .03em; }
+  .outro .ft { margin-top: 14px; font: 600 19px "JetBrains Mono", monospace; color: #8d9bc8; }
+</style></head><body><div id="m"></div>
+<script>
+const K = new URLSearchParams(location.search).get("k");
+const M = document.getElementById("m");
+if (K === "quad") {
+  M.innerHTML = `<div class="quad-ov"><div class="qh"></div><div class="qv"></div>
+    <div class="qt g" style="left:18px;top:16px"><b>FULL-DUPLEX</b> · 24 kHz Voice + &lt;1 ms Barge-In</div>
+    <div class="qt m" style="right:18px;top:16px"><b>OMNI BLITZ</b> · HD Vision + Whisper-24L + 160+ tok/s</div>
+    <div class="qt v" style="left:18px;bottom:16px"><b>LIVE FILM</b> · Real-Time HD Frame Reasoning</div>
+    <div class="qt" style="right:18px;bottom:16px"><b>262K CONTEXT</b> · 13.5K Prefill · 115 tok/s Decode</div>
+    <div class="qc"><div class="t">Spark<span>Omni</span></div><div class="s">Full-Duplex · 262K · 160+ tok/s · One DGX Spark</div></div>
+  </div>`;
+} else if (K === "outro") {
+  M.innerHTML = `<div class="outro">
+    <div class="k">ONE DESKTOP BOX · NVIDIA DGX SPARK · ZERO PYTHON IN THE HOT PATH</div>
+    <h1>SparkOmni</h1>
+    <div class="sub">Full-duplex <b>vision, speech &amp; 24 kHz voice</b> across <b>262K context</b> — 1× real time</div>
+    <div class="row">
+      <div class="box"><div class="v" style="color:#3ee8ff">13.5K tok/s</div><div class="l">Flat Prefill to 262,144 · 6/6 NIAH</div></div>
+      <div class="box"><div class="v" style="color:#3dffa8">160+ tok/s</div><div class="l">DSpark-15 · 110+ tok/s Flat @ 262K</div></div>
+      <div class="box"><div class="v" style="color:#ff57c8">23× RT</div><div class="l">24 kHz Voice · 6.8 ms Audio · 46 ms Vision</div></div>
+    </div>
+    <div class="url">github.com/Enntity/sparkomni</div>
+    <div class="ft">MiniCPM-o 5.5 (35B-A3B MoE) · Native C++20 / CUDA SM121 Glitter Engine · Apache-2.0</div>
+  </div>`;
+}
+document.fonts.ready.then(() => { document.body.dataset.ready = "1"; });
+</script></body></html>
+"""
 
-def probe_duration(path: pathlib.Path) -> float:
+
+def probe(path: pathlib.Path) -> float:
     out = subprocess.run(
         [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
         capture_output=True, text=True, check=True,
@@ -121,10 +203,25 @@ def data_uri(path: pathlib.Path, mime: str) -> str:
     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def wav_to_stereo_48k(path_or_bytes: pathlib.Path | bytes, tmp: pathlib.Path, tag: str) -> np.ndarray:
+    if isinstance(path_or_bytes, bytes):
+        src = tmp / f"{tag}_in.wav"
+        src.write_bytes(path_or_bytes)
+    else:
+        src = path_or_bytes
+    out = tmp / f"{tag}_48k.wav"
+    subprocess.run(
+        [FFMPEG, "-y", "-loglevel", "error", "-i", str(src),
+         "-vn", "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(out)],
+        check=True,
+    )
+    with wave.open(str(out), "rb") as w:
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    return pcm.reshape(-1, 2).astype(np.float32) / 32768.0
+
+
 def encode_screencast(frames: list[float], frames_dir: pathlib.Path, out_mp4: pathlib.Path,
-                      skip_s: float = 0.25, fade: bool = True) -> tuple[float, float]:
-    """Re-time CDP screencast timestamps to constant 30 fps H.264 BT.709.
-    Returns (duration_s, t0_epoch_s) so live audio events align to frame 0!"""
+                      skip_s: float = 0.25, fade_in: float = 0.22, fade_out: float = 0.22) -> tuple[float, float]:
     t0 = frames[0] + skip_s
     end = frames[-1]
     n_out = max(1, int((end - t0) * FPS))
@@ -141,9 +238,12 @@ def encode_screencast(frames: list[float], frames_dir: pathlib.Path, out_mp4: pa
             last = k
         f.write(f"file {last:06d}.jpg\n")
     dur = n_out / FPS
-    vf = ["scale=1920:1080:in_range=pc:out_range=tv", "format=yuv420p"]
-    if fade:
-        vf = [f"fade=t=in:st=0:d=0.30", f"fade=t=out:st={max(0, dur - 0.35):.3f}:d=0.35"] + vf
+    vf = ["scale=1920:1080:in_range=pc:out_range=tv"]
+    if fade_in > 0:
+        vf.append(f"fade=t=in:st=0:d={fade_in:.2f}")
+    if fade_out > 0:
+        vf.append(f"fade=t=out:st={max(0, dur - fade_out):.3f}:d={fade_out:.2f}")
+    vf.append("format=yuv420p")
     subprocess.run(
         [FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat),
          "-vf", ",".join(vf), "-r", str(FPS), *ENCODE, str(out_mp4)],
@@ -152,55 +252,8 @@ def encode_screencast(frames: list[float], frames_dir: pathlib.Path, out_mp4: pa
     return dur, t0
 
 
-def slice_duplex_video(video_path: pathlib.Path, tmp: pathlib.Path, max_secs: int = 8) -> list[tuple[str, str]]:
-    """Slice video into 1-second 16 kHz mono WAV + 448px PNG frames."""
-    dur = min(max_secs, int(probe_duration(video_path)))
-    slices: list[tuple[str, str]] = []
-    for sec in range(dur):
-        wav_p = tmp / f"aud_{sec:02d}.wav"
-        png_p = tmp / f"frm_{sec:02d}.png"
-        subprocess.run(
-            [FFMPEG, "-y", "-loglevel", "error", "-ss", str(sec), "-t", "1.0", "-i", str(video_path),
-             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_p)],
-            check=True,
-        )
-        subprocess.run(
-            [FFMPEG, "-y", "-loglevel", "error", "-ss", f"{sec + 0.5:.2f}", "-i", str(video_path),
-             "-frames:v", "1", "-vf", "scale=448:-2", str(png_p)],
-            check=True,
-        )
-        slices.append((data_uri(wav_p, "audio/wav"), data_uri(png_p, "image/png")))
-    return slices
-
-
-def wav_bytes_to_stereo_48k(wav_bytes: bytes, tmp: pathlib.Path, tag: str) -> np.ndarray:
-    raw = tmp / f"{tag}_in.wav"
-    out = tmp / f"{tag}_48k.wav"
-    raw.write_bytes(wav_bytes)
-    subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-i", str(raw),
-         "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(out)],
-        check=True,
-    )
-    with wave.open(str(out), "rb") as w:
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-    return pcm.reshape(-1, 2).astype(np.float32) / 32768.0
-
-
-def file_to_stereo_48k(path: pathlib.Path, tmp: pathlib.Path, tag: str) -> np.ndarray:
-    out = tmp / f"{tag}_48k.wav"
-    subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-i", str(path),
-         "-vn", "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(out)],
-        check=True,
-    )
-    with wave.open(str(out), "rb") as w:
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-    return pcm.reshape(-1, 2).astype(np.float32) / 32768.0
-
-
-async def capture_scene(base_url: str, frames_dir: pathlib.Path, drive, channel: str | None = "chrome",
-                        tail_ms: int = 800, timeout_s: int = 240):
+async def capture_page(url: str, frames_dir: pathlib.Path, drive, channel: str | None = "chrome",
+                       tail_ms: int = 450, timeout_s: int = 240):
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
@@ -228,13 +281,12 @@ async def capture_scene(base_url: str, frames_dir: pathlib.Path, drive, channel:
             ack.add_done_callback(lambda t: t.cancelled() or t.exception())
 
         cdp.on("Page.screencastFrame", on_frame)
-        await page.goto(base_url, wait_until="domcontentloaded")
+        await page.goto(url, wait_until="domcontentloaded")
         await page.wait_for_function("window.__ready === true", timeout=30000)
-        await page.evaluate(OVERLAY_JS)
         await cdp.send("Page.startScreencast", {
             "format": "jpeg", "quality": 95, "maxWidth": 1920, "maxHeight": 1080, "everyNthFrame": 1,
         })
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.30)
         meta = await asyncio.wait_for(drive(page, frames), timeout_s)
         await asyncio.sleep(tail_ms / 1000.0)
         await cdp.send("Page.stopScreencast")
@@ -242,298 +294,298 @@ async def capture_scene(base_url: str, frames_dir: pathlib.Path, drive, channel:
     return frames, meta
 
 
-async def record_duplex_scene(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
-    """Act I: Live full-duplex video+audio streaming + real 24 kHz Token2Wav voice + instant barge-in."""
-    video_path = MEDIA / "omni_duplex1.mp4"
-    slices = slice_duplex_video(video_path, tmp, max_secs=8)
-    # Pre-warm duplex reset
-    http_post(f"{base_url}/v1/duplex/prepare", {"system_prompt": "", "force_listen_count": 0})
+async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
+    """Act I (100% English): Live Skiing video + real 24 kHz English voice + mid-sentence barge-in!"""
+    ski_vid = MEDIA / "Skiing.mp4"
+    u1_wav = MEDIA / "user_turn1.wav"
+    u2_wav = MEDIA / "user_barge.wav"
+
+    # Pad Turn 1 audio to 5s (2.9s speech + silence) and Turn 2 audio to 5s (2.3s speech + silence)
+    p1_wav = tmp / "p1_mix.wav"
+    p2_wav = tmp / "p2_mix.wav"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(u1_wav), "-af", "apad=whole_dur=6", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(p1_wav)], check=True)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(u2_wav), "-af", "apad=whole_dur=6", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(p2_wav)], check=True)
+
+    def make_slices(wav_src: pathlib.Path, count: int, vid_offset: float, pfx: str) -> list[tuple[str, str]]:
+        out = []
+        for s in range(count):
+            aw = tmp / f"{pfx}_a{s}.wav"
+            fp = tmp / f"{pfx}_f{s}.png"
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", str(s), "-t", "1.0", "-i", str(wav_src), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(aw)], check=True)
+            t_vid = (vid_offset + s * 0.85) % 8.8
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", f"{t_vid:.2f}", "-i", str(ski_vid), "-frames:v", "1", "-vf", "scale=448:-2", str(fp)], check=True)
+            out.append((data_uri(aw, "audio/wav"), data_uri(fp, "image/png")))
+        return out
+
+    s1 = make_slices(p1_wav, 5, 0.4, "t1")
+    s2 = make_slices(p2_wav, 5, 4.2, "t2")
+
+    http_post(f"{base_url}/v1/duplex/prepare", {
+        "system_prompt": "You are SparkOmni, a sharp, concise English-speaking omni assistant watching live video and listening in real time. Always reply naturally in English.",
+        "force_listen_count": 0,
+    })
+
     fdir = tmp / "frames_duplex"
     fdir.mkdir()
-
-    audio_events: list[dict[str, Any]] = []
-    video_start_ts = {"t": 0.0}
+    voice_events: list[dict[str, Any]] = []
 
     async def drive(page, frames):
-        cap = lambda k, t, top=False: page.evaluate(f"window.__ov.caption({json.dumps(k)}, {json.dumps(t)}, {json.dumps(top)})")
+        await page.evaluate(DUPLEX_OVERLAY_JS)
         await page.evaluate("window.__sparkomniDemo.setMode('duplex')")
-        await cap("Full-Duplex 1 Hz TDM", "Streaming live video + 16 kHz audio into SparkOmni on GB10", True)
-        await asyncio.sleep(0.7)
+        ov = lambda b, t, barge=False: page.evaluate(f"window.__ov.set({json.dumps(b)}, {json.dumps(t)}, {json.dumps(barge)})")
 
-        # Start showing the real elevator video in the Eye card!
-        await page.evaluate('window.__sparkomniDemo.setDemoVideo("/demo-assets/omni_duplex1.mp4")')
-        video_start_ts["t"] = frames[-1] if frames else 0.0
+        await page.evaluate('window.__sparkomniDemo.setDemoVideo("/demo-assets/Skiing.mp4")')
+        await page.evaluate("document.getElementById('demoVideo').loop = true;")
+        await ov("FULL-DUPLEX OMNI", 'User: "Hey SparkOmni, what is happening in this video?"')
+        u1_ts = frames[-1] if frames else 0.0
+        voice_events.append({"kind": "user1", "ts": u1_ts})
 
-        spoken_acc = ""
-        ai_voice_cursor_ts = 0.0
-        for sec, (aud_uri, img_uri) in enumerate(slices):
+        spoken1 = ""
+        ai1_started = False
+        ai_cursor = u1_ts + 2.95  # Start AI English reply cleanly right after user_turn1.wav (2.92s)
+        barge_ts = 0.0
+
+        # Turn 1: 0..4s (user speaks ~2.9s -> AI answers live in 24 kHz English voice!)
+        for sec, (aud_u, img_u) in enumerate(s1):
             t_tick0 = asyncio.get_running_loop().time()
-            # Run real LIVE GB10 duplex_step + Token2Wav 24 kHz synthesis!
             res = await asyncio.to_thread(
                 http_post,
                 f"{base_url}/v1/duplex/step",
-                {
-                    "audio": aud_uri,
-                    "image": img_uri,
-                    "max_speak_tokens": 28,
-                    "speak_threshold": 0.50,
-                    "generate_tts_codes": True,
-                },
+                {"audio": aud_u, "image": img_u, "max_speak_tokens": 20, "speak_threshold": 0.45, "generate_tts_codes": True},
             )
             now_ts = frames[-1] if frames else 0.0
-            # Mute browser WebAudio during headless capture (we mux exact 24 kHz PCM into the MP4 track!)
             res_ui = dict(res)
             wav_b64 = res_ui.pop("audio_wav_b64", None)
             if not res.get("is_listen", True) and res.get("text"):
-                spoken_acc += res["text"]
-                res_ui["text"] = spoken_acc
+                spoken1 += res["text"]
+                res_ui["text"] = spoken1.strip()
+                if wav_b64:
+                    wb = base64.b64decode(wav_b64)
+                    dur_w = max(0.0, (len(wb) - 44) / (24000.0 * 2.0))
+                    # Chain chunks seamlessly within the same spoken sentence (zero artificial pauses!)
+                    st = ai_cursor if ai1_started else max(now_ts, ai_cursor)
+                    ai1_started = True
+                    voice_events.append({"kind": "ai1", "ts": st, "wav_bytes": wb})
+                    ai_cursor = st + dur_w
+                await ov("24 kHz LIVE ENGLISH", f"P(speak)={res.get('p_speak',0):.2f} · Speaking live from 1 Hz video stream")
             await page.evaluate(f"window.__sparkomniDemo.applyDuplexResult({json.dumps(res_ui)})")
 
-            if sec == 0:
-                await cap("Listening & Watching", "P(speak) stays near 0.00 while the user asks how many floors to floor 24", True)
-            elif not res.get("is_listen", True):
-                t = res.get("timing") or {}
-                v_ms = t.get("vocoder_ms", 0)
-                if wav_b64:
-                    start_t = max(now_ts, ai_voice_cursor_ts)
-                    wav_bytes = base64.b64decode(wav_b64)
-                    # Estimate wav duration (24 kHz 16-bit mono)
-                    dur_w = max(0.0, (len(wav_bytes) - 44) / (24000.0 * 2.0))
-                    audio_events.append({"ts": start_t, "wav_bytes": wav_bytes})
-                    ai_voice_cursor_ts = start_t + dur_w
-                await cap(
-                    "Instant Turn-Take + 24 kHz Voice",
-                    f"P(speak)={res.get('p_speak', 0):.2f} · counts elevator floors live · Token2Wav {v_ms:.0f} ms (24 kHz)",
-                    True,
-                )
-
-            # Pace ticks smoothly at ~1.05 s so live video & audio play naturally at 1× real time
             dt = asyncio.get_running_loop().time() - t_tick0
-            if dt < 0.98:
-                await asyncio.sleep(0.98 - dt)
+            if dt < 0.88:
+                await asyncio.sleep(0.88 - dt)
 
-        # Let the final 24 kHz AI voice finish speaking, then demonstrate live lock-free barge-in!
-        await asyncio.sleep(1.4)
-        await cap("Lock-Free Barge-In", "Single atomic interrupt halts generation & playback mid-sentence in < 1 ms", True)
+        # Let Turn 1 English sentence play cleanly (~2.2s), then fire real <1 ms barge-in!
+        now_ts = frames[-1] if frames else 0.0
+        target_barge = max(now_ts + 0.40, min(ai_cursor + 0.10, u1_ts + 5.75))
+        if target_barge > now_ts:
+            await asyncio.sleep(target_barge - now_ts)
+
+        # REAL LIVE BARGE-IN!
+        barge_ts = frames[-1] if frames else 0.0
+        await ov("⚡ BARGE-IN < 1 ms", 'Interrupt: "Hold on — what color is their backpack?"', True)
         await page.evaluate("window.__sparkomniDemo.triggerBargeIn()")
-        await asyncio.sleep(1.8)
-        await page.evaluate("window.__ov.hide()")
-        return {"video_start_ts": video_start_ts["t"], "audio_events": audio_events}
+        await asyncio.sleep(0.18)  # Ensure server processes /v1/duplex/barge_in before Turn 2 step 0
+        voice_events.append({"kind": "user2", "ts": barge_ts})
+        ai2_started = False
+        ai_cursor = barge_ts + 2.38  # Play AI Turn 2 right after user_barge.wav (2.33s)
 
-    frames, meta = await capture_scene(base_url, fdir, drive, tail_ms=500)
-    out_mp4 = OUT / "scene-duplex-video.mp4"
-    dur, t0 = encode_screencast(frames, fdir, out_mp4, skip_s=0.25)
+        spoken2 = ""
+        for sec, (aud_u, img_u) in enumerate(s2):
+            t_tick0 = asyncio.get_running_loop().time()
+            res = await asyncio.to_thread(
+                http_post,
+                f"{base_url}/v1/duplex/step",
+                {"audio": aud_u, "image": img_u, "max_speak_tokens": 22, "speak_threshold": 0.45, "generate_tts_codes": True},
+            )
+            now_ts = frames[-1] if frames else 0.0
+            res_ui = dict(res)
+            wav_b64 = res_ui.pop("audio_wav_b64", None)
+            if not res.get("is_listen", True) and res.get("text"):
+                spoken2 += res["text"]
+                res_ui["text"] = spoken2.strip()
+                if wav_b64:
+                    wb = base64.b64decode(wav_b64)
+                    dur_w = max(0.0, (len(wb) - 44) / (24000.0 * 2.0))
+                    st = ai_cursor if ai2_started else max(now_ts, ai_cursor)
+                    ai2_started = True
+                    voice_events.append({"kind": "ai2", "ts": st, "wav_bytes": wb})
+                    ai_cursor = st + dur_w
+                await ov("INSTANT PIVOT · 24 kHz", "Answered live after barge-in · Token2Wav 24 kHz English")
+                await page.evaluate(f"window.__sparkomniDemo.applyDuplexResult({json.dumps(res_ui)})")
+            elif not spoken2:
+                # Still listening to user's barge-in question — keep UI clean in listen mode
+                res_ui["is_listen"] = True
+                res_ui["p_speak"] = 0.0
+                await page.evaluate(f"window.__sparkomniDemo.applyDuplexResult({json.dumps(res_ui)})")
 
-    # Build synced 48 kHz stereo audio track: real user speech from omni_duplex1.mp4 + real 24 kHz Token2Wav AI voice!
+            dt = asyncio.get_running_loop().time() - t_tick0
+            if dt < 0.82:
+                await asyncio.sleep(0.82 - dt)
+
+        # Ensure Turn 2 English voice finishes completely before fading out!
+        now_ts = frames[-1] if frames else 0.0
+        tail_wait = max(1.0, (ai_cursor - now_ts) + 0.65)
+        await asyncio.sleep(min(tail_wait, 3.0))
+        return {"voice_events": voice_events, "barge_ts": barge_ts, "spoken1": spoken1.strip(), "spoken2": spoken2.strip()}
+
+    frames, meta = await capture_page(base_url, fdir, drive, tail_ms=400)
+    out_vid = OUT / "scene-duplex-video.mp4"
+    dur, t0 = encode_screencast(frames, fdir, out_vid, skip_s=0.22, fade_in=0.15, fade_out=0.20)
+
+    # Assemble crystal-clear stereo voice track (User Turn 1 -> AI Turn 1 [hard cut at barge_ts!] -> User Turn 2 -> AI Turn 2!)
     n_samples = int(round(dur * SR))
     mix = np.zeros((n_samples, 2), dtype=np.float32)
+    barge_sample = int(round((meta["barge_ts"] - t0) * SR))
 
-    def place(sig: np.ndarray, t_rel: float, gain: float = 1.0):
+    def place(sig: np.ndarray, t_rel: float, gain: float = 1.0, hard_end_sample: int | None = None):
         i0 = int(round(t_rel * SR))
         if i0 < 0:
             sig = sig[-i0:]
             i0 = 0
-        i1 = min(n_samples, i0 + len(sig))
+        lim = min(n_samples, hard_end_sample) if hard_end_sample is not None else n_samples
+        i1 = min(lim, i0 + len(sig))
         if i1 > i0:
-            mix[i0:i1] += sig[: i1 - i0] * gain
+            chunk = sig[: i1 - i0].copy()
+            if hard_end_sample is not None and i1 == lim and len(chunk) > 800:
+                chunk[-800:] *= np.linspace(1.0, 0.0, 800, dtype=np.float32)[:, None]
+            mix[i0:i1] += chunk * gain
 
-    user_pcm = file_to_stereo_48k(video_path, tmp, "duplex_user")
-    # User speaks cleanly during the first ~4.5 s of omni_duplex1.mp4; gently fade user clip after 4.8 s so AI voice shines!
-    u_lim = min(len(user_pcm), int(4.8 * SR))
-    u_seg = user_pcm[:u_lim].copy()
-    fade_n = min(len(u_seg), int(0.35 * SR))
-    u_seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
-    place(u_seg, meta["video_start_ts"] - t0, gain=0.92)
+    u1_pcm = wav_to_stereo_48k(u1_wav, tmp, "u1")
+    u2_pcm = wav_to_stereo_48k(u2_wav, tmp, "u2")
+    ai_idx = 0
+    for ev in meta["voice_events"]:
+        k = ev["kind"]
+        t_rel = ev["ts"] - t0
+        if k == "user1":
+            place(u1_pcm, t_rel, gain=0.92)
+        elif k == "user2":
+            place(u2_pcm, t_rel, gain=0.95)
+        elif k == "ai1":
+            ai_pcm = wav_to_stereo_48k(ev["wav_bytes"], tmp, f"ai_{ai_idx}")
+            ai_idx += 1
+            place(ai_pcm, t_rel, gain=1.12, hard_end_sample=barge_sample)
+        elif k == "ai2":
+            ai_pcm = wav_to_stereo_48k(ev["wav_bytes"], tmp, f"ai_{ai_idx}")
+            ai_idx += 1
+            place(ai_pcm, t_rel, gain=1.15)
 
-    for idx, ev in enumerate(meta["audio_events"]):
-        ai_pcm = wav_bytes_to_stereo_48k(ev["wav_bytes"], tmp, f"ai_voice_{idx}")
-        place(ai_pcm, ev["ts"] - t0, gain=1.08)
-
-    mix = np.clip(mix, -0.96, 0.96)
     voice_wav = OUT / "scene-duplex-voice.wav"
     with wave.open(str(voice_wav), "wb") as w:
-        w.setnchannels(2)
-        w.setsampwidth(2)
-        w.setframerate(SR)
-        w.writeframes((mix * 32767.0).astype(np.int16).tobytes())
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes((np.clip(mix, -0.96, 0.96) * 32767.0).astype(np.int16).tobytes())
 
     final_duplex = OUT / "sparkomni-duplex.mp4"
     subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-i", str(out_mp4), "-i", str(voice_wav),
+        [FFMPEG, "-y", "-loglevel", "error", "-i", str(out_vid), "-i", str(voice_wav),
          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
          str(final_duplex)],
         check=True,
     )
-    print(f"[demo] {final_duplex}: {dur:.1f}s ({len(meta['audio_events'])} live 24 kHz Token2Wav voice chunks)")
-    return {"video": out_mp4, "voice_wav": voice_wav, "final": final_duplex, "dur": dur}
+    print(f"[act1] {final_duplex}: {dur:.1f}s | T1={meta['spoken1']!r} | T2={meta['spoken2']!r}")
+    return {"video": out_vid, "voice_wav": voice_wav, "final": final_duplex, "dur": dur}
 
 
-async def record_vision_spec_scene(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
-    """Act II: HD dynamic-slice vision (highway.png) + Whisper-24L audio + 140+ tok/s DSpark-15 spec."""
-    http_post(f"{base_url}/v1/reset", {})
-    highway_uri = data_uri(MEDIA / "highway.png", "image/png")
-    audio_uri = data_uri(MEDIA / "user_audio.wav", "audio/wav")
-    fdir = tmp / "frames_vision"
+async def record_blitz_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
+    """Act II (100% English): Live 3-column Omnimodal Blitz (HD Sign OCR + Whisper-24L Davos Speech + 155+ tok/s DSpark-15)."""
+    hw_uri = data_uri(MEDIA / "highway.png", "image/png")
+    aud_uri = data_uri(MEDIA / "trump_wef_6s.wav", "audio/wav")
+    fdir = tmp / "frames_blitz"
     fdir.mkdir()
 
     async def drive(page, frames):
-        cap = lambda k, t: page.evaluate(f"window.__ov.caption({json.dumps(k)}, {json.dumps(t)}, false)")
-        await page.evaluate("window.__sparkomniDemo.setMode('chat')")
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.35)
+        r1 = await page.evaluate(f"window.__blitz.runVision({json.dumps(hw_uri)})")
+        await asyncio.sleep(0.75)
+        r2 = await page.evaluate(f"window.__blitz.runAudio({json.dumps(aud_uri)})")
+        await asyncio.sleep(0.75)
+        r3 = await page.evaluate("window.__blitz.runCode()")
+        await asyncio.sleep(2.4)
+        return {"v": r1.get("text", ""), "a": r2.get("text", ""), "tps": (r3.get("timing") or {}).get("tok_per_sec", 0)}
 
-        await cap("HD Dynamic Vision", "MiniCPMV4_7 slices highway.png into HD grids (~85 ms) and reads distant street signs")
-        await page.evaluate(
-            f"""window.__sparkomniDemo.sendChat(
-                "Read the exact road names shown on the green overhead exit sign in this highway photo. Be concise.",
-                [{{ kind: "image", name: "highway.png", data: {json.dumps(highway_uri)} }}],
-                {{ maxTokens: 96 }}
-            )"""
-        )
-        await asyncio.sleep(1.5)
-
-        await cap("Native Whisper-24L Speech", "Streaming 16 kHz audio straight into the same SM121 backbone — zero separate STT server")
-        await page.evaluate("window.__sparkomniDemo.resetChat()")
-        await page.evaluate(
-            f"""window.__sparkomniDemo.sendChat(
-                "Transcribe this speech clip and give a one-sentence English translation.",
-                [{{ kind: "audio", name: "user_audio.wav", data: {json.dumps(audio_uri)} }}],
-                {{ maxTokens: 110 }}
-            )"""
-        )
-        await asyncio.sleep(1.5)
-
-        await cap("DSpark-15 Speculative Decode", "Hot-49K FP8 drafter + L2 FP8 Markov + Dual-SAM Copy Drafter flying at 135–146 tok/s")
-        await page.evaluate("window.__sparkomniDemo.resetChat()")
-        await page.evaluate(
-            """window.__sparkomniDemo.sendChat(
-                "Write a clean Python function def fib(n): using iterative O(n) time and O(1) space, plus 3 assert tests.",
-                [],
-                { maxTokens: 180 }
-            )"""
-        )
-        await asyncio.sleep(1.8)
-        await page.evaluate("window.__ov.hide()")
-        return {}
-
-    frames, _ = await capture_scene(base_url, fdir, drive, tail_ms=600)
-    out_mp4 = OUT / "sparkomni-vision-audio.mp4"
-    dur, _ = encode_screencast(frames, fdir, out_mp4, skip_s=0.25)
-    print(f"[demo] {out_mp4}: {dur:.1f}s ({len(frames)} frames)")
+    frames, meta = await capture_page(f"{base_url}/demo/omni_blitz.html", fdir, drive, tail_ms=350)
+    out_mp4 = OUT / "sparkomni-omni-blitz.mp4"
+    dur, _ = encode_screencast(frames, fdir, out_mp4, skip_s=0.22)
+    print(f"[act2] {out_mp4}: {dur:.1f}s | DSpark={meta['tps']:.1f} tok/s | vis={meta['v'][:50]!r}")
     return {"video": out_mp4, "dur": dur}
 
 
-async def record_256k_niah_scene(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
-    """Act III: LIVE 64K & 245K NIAH at 13,000+ tok/s flat prefill + 110 tok/s decode + Inspector."""
-    http_post(f"{base_url}/v1/reset", {})
-    fdir = tmp / "frames_256k"
+async def record_cinema_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
+    """Act III (100% English): Watching Tears of Steel live on GB10 with real-time frame commentary."""
+    fdir = tmp / "frames_cinema"
     fdir.mkdir()
 
     async def drive(page, frames):
-        cap = lambda k, t: page.evaluate(f"window.__ov.caption({json.dumps(k)}, {json.dumps(t)}, false)")
-        await page.evaluate("window.__sparkomniDemo.setMode('chat')")
-        await asyncio.sleep(0.6)
-
-        await cap("Live 64K NIAH", "Prefilling 65,536 tokens at 13,400+ tok/s (~4.9 s) — watch the KV bar & decode speed")
-        await page.evaluate("window.__sparkomniDemo.runNiah(65536)")
-        await asyncio.sleep(1.6)
-
-        await cap("Live 245K NIAH (94% of 262K)", "Quarter-million tokens prefilled at 13,000+ tok/s, decoded flat at 110 tok/s — nothing sped up")
-        await page.evaluate("window.__sparkomniDemo.runNiah(245000)")
-        await asyncio.sleep(1.8)
-
-        await cap("Native Glitter SM121 Engine", "Full 262,144 context · DSpark-15 · Whisper-24L · MiniCPMV4_7 · 25 Hz TTS · 24 kHz Token2Wav")
-        await page.evaluate("window.__sparkomniDemo.toggleDrawer(true)")
-        await asyncio.sleep(3.2)
-        await page.evaluate("window.__sparkomniDemo.toggleDrawer(false)")
-        await page.evaluate("window.__ov.hide()")
+        await page.evaluate("window.__cinema.run(6)")
+        await asyncio.sleep(0.8)
         return {}
 
-    frames, _ = await capture_scene(base_url, fdir, drive, tail_ms=600, timeout_s=300)
-    out_mp4 = OUT / "sparkomni-256k-niah.mp4"
-    dur, _ = encode_screencast(frames, fdir, out_mp4, skip_s=0.25)
-    print(f"[demo] {out_mp4}: {dur:.1f}s ({len(frames)} frames)")
+    frames, _ = await capture_page(f"{base_url}/demo/live_cinema.html", fdir, drive, tail_ms=300)
+    out_mp4 = OUT / "sparkomni-live-cinema.mp4"
+    dur, _ = encode_screencast(frames, fdir, out_mp4, skip_s=0.22)
+    print(f"[act3] {out_mp4}: {dur:.1f}s ({len(frames)} frames)")
     return {"video": out_mp4, "dur": dur}
 
 
-async def render_title_cards(tmp: pathlib.Path) -> dict[str, pathlib.Path]:
+async def record_warp_256k(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
+    """Act IV (100% English): Live 65K NIAH laser scanner @ 13.4K tok/s + flat 262K curve."""
+    fdir = tmp / "frames_warp"
+    fdir.mkdir()
+
+    async def drive(page, frames):
+        await asyncio.sleep(0.35)
+        res = await page.evaluate("window.__warp.runLive64k()")
+        await asyncio.sleep(2.8)
+        return res
+
+    frames, meta = await capture_page(f"{base_url}/demo/warp_256k.html", fdir, drive, tail_ms=350)
+    out_mp4 = OUT / "sparkomni-256k-warp.mp4"
+    dur, _ = encode_screencast(frames, fdir, out_mp4, skip_s=0.22)
+    print(f"[act4] {out_mp4}: {dur:.1f}s | pass={meta.get('ok')} pf={meta.get('pfTps',0):.0f} dec={meta.get('decTps',0):.1f}")
+    return {"video": out_mp4, "dur": dur}
+
+
+async def render_pack_pngs(tmp: pathlib.Path) -> dict[str, pathlib.Path]:
     from playwright.async_api import async_playwright
-
-    cards = ["intro", "act-duplex", "act-vision", "act-256k", "benchmarks", "outro"]
+    html = tmp / "pack.html"
+    html.write_text(PACK_HTML)
     out: dict[str, pathlib.Path] = {}
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         page = await browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
-        for c in cards:
-            await page.goto(f"{(HERE / 'cards.html').as_uri()}?card={c}")
+        for k in ("quad", "outro"):
+            await page.goto(f"{html.as_uri()}?k={k}")
             await page.wait_for_selector("body[data-ready]")
-            png = tmp / f"card-{c}.png"
-            await page.screenshot(path=str(png))
-            out[c] = png
+            png = tmp / f"pack-{k}.png"
+            await page.screenshot(path=str(png), omit_background=(k == "quad"))
+            out[k] = png
         await browser.close()
     return out
 
 
-def make_still_clip(png: pathlib.Path, dur: float, out_mp4: pathlib.Path):
-    vf = [
-        f"fps={FPS}",
-        "scale=1920:1080:in_range=pc:out_range=tv",
-        "fade=t=in:st=0:d=0.35",
-        f"fade=t=out:st={max(0, dur - 0.35):.2f}:d=0.35",
-        "format=yuv420p",
+def make_still(png: pathlib.Path, dur: float, out_mp4: pathlib.Path):
+    vf = f"fps={FPS},scale=1920:1080:in_range=pc:out_range=tv,fade=t=in:st=0:d=0.25,fade=t=out:st={max(0, dur - 0.35):.2f}:d=0.35,format=yuv420p"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-t", f"{dur:.3f}", "-i", str(png), "-vf", vf, "-r", str(FPS), *ENCODE, str(out_mp4)], check=True)
+
+
+def make_quad(sources: list[tuple[pathlib.Path, float]], quad_png: pathlib.Path, dur: float, out_mp4: pathlib.Path):
+    inputs, filters = [], []
+    for i, (src, start) in enumerate(sources):
+        total = probe(src)
+        st = max(0.0, min(start, max(0.0, total - dur - 0.1)))
+        inputs += ["-ss", f"{st:.2f}", "-t", f"{dur:.3f}", "-i", str(src)]
+        filters.append(f"[{i}:v]scale=960:540,fps={FPS},setpts=PTS-STARTPTS[q{i}]")
+    inputs += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(quad_png)]
+    filters += [
+        "[q0][q1]hstack=inputs=2[top]",
+        "[q2][q3]hstack=inputs=2[bot]",
+        "[top][bot]vstack=inputs=2[grid]",
+        f"[grid][4:v]overlay=0:0:shortest=1,fade=t=in:st=0:d=0.20,fade=t=out:st={max(0, dur - 0.25):.2f}:d=0.25,format=yuv420p[out]",
     ]
-    subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-loop", "1", "-t", f"{dur:.3f}", "-i", str(png),
-         "-vf", ",".join(vf), "-r", str(FPS), *ENCODE, str(out_mp4)],
-        check=True,
-    )
-
-
-def synth_ambient_bed(total_dur: float) -> np.ndarray:
-    """Clean, cinematic D-minor electronic pulse bed (ducked under live duplex speech)."""
-    n = int(round(total_dur * SR))
-    t = np.arange(n, dtype=np.float64) / SR
-    out = np.zeros((n, 2), dtype=np.float64)
-    chords = [
-        [146.83, 220.00, 261.63, 329.63],
-        [116.54, 174.61, 220.00, 293.66],
-        [174.61, 220.00, 261.63, 329.63],
-        [130.81, 196.00, 261.63, 293.66],
-    ]
-    bar = 4.0 * 60.0 / 118.0
-    for ci, freqs in enumerate(chords):
-        mask = ((t // (bar * 2)) % len(chords)) == ci
-        for fi, f in enumerate(freqs):
-            pan = 0.32 + 0.36 * (fi / max(1, len(freqs) - 1))
-            sig = np.sin(2 * math.pi * f * t) * 0.048
-            out[mask, 0] += sig[mask] * (1.0 - pan)
-            out[mask, 1] += sig[mask] * pan
-    step = 60.0 / 118.0 / 4.0
-    arp = [293.66, 349.23, 440.00, 523.25, 440.00, 349.23, 329.63, 440.00]
-    phase = (t % step) / step
-    env = np.exp(-phase * 7.8)
-    idx = (t // step).astype(np.int64) % len(arp)
-    freqs_t = np.array(arp)[idx]
-    arp_sig = np.sin(2 * math.pi * np.cumsum(freqs_t) / SR) * env * 0.055
-    out[:, 0] += arp_sig * 0.62
-    out[:, 1] += arp_sig * 0.78
-    return out.astype(np.float32)
-
-
-def make_chime(freqs: list[float], dur: float = 1.3, gain: float = 0.032) -> np.ndarray:
-    n = int(round(dur * SR))
-    t = np.arange(n, dtype=np.float64) / SR
-    sig = np.zeros((n, 2), dtype=np.float64)
-    for k, f in enumerate(freqs):
-        env = np.minimum(1.0, t / 0.015) * np.exp(-t * (2.6 + 0.4 * k))
-        w = (np.sin(2 * math.pi * f * t) + 0.22 * np.sin(2 * math.pi * f * 2.0 * t)) * env
-        pan = 0.25 + 0.5 * (k / max(1, len(freqs) - 1))
-        sig[:, 0] += w * (1.0 - pan)
-        sig[:, 1] += w * pan
-    return (sig * gain).astype(np.float32)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(filters), "-map", "[out]", "-r", str(FPS), *ENCODE, str(out_mp4)], check=True)
 
 
 def make_gif(src: pathlib.Path, start: float, dur: float, fps: int, out_gif: pathlib.Path, width: int = 880):
-    total = probe_duration(src)
+    total = probe(src)
     st = max(0.0, min(start, max(0.0, total - dur - 0.1)))
     d = min(dur, max(0.5, total - st))
     vf = (
@@ -546,114 +598,80 @@ def make_gif(src: pathlib.Path, start: float, dur: float, fps: int, out_gif: pat
          "-vf", vf, str(out_gif)],
         check=True,
     )
-    sz = out_gif.stat().st_size / (1024 * 1024)
-    print(f"[gif ] {out_gif}: {d:.1f}s @ {fps}fps ({sz:.2f} MB)")
+    print(f"[gif ] {out_gif}: {d:.1f}s @ {fps}fps ({out_gif.stat().st_size / (1024*1024):.2f} MB)")
 
 
-def assemble_wow(cards: dict[str, pathlib.Path], duplex: dict[str, Any], vision: dict[str, Any],
-                 niah: dict[str, Any], tmp: pathlib.Path):
-    segments: list[tuple[str, pathlib.Path, float]] = []
+def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str, Any],
+                 warp: dict[str, Any], pack: dict[str, pathlib.Path], music_path: pathlib.Path,
+                 tmp: pathlib.Path):
+    quad_mp4 = tmp / "seg-quad.mp4"
+    make_quad(
+        [
+            (duplex["video"], 2.6),
+            (blitz["video"], max(0.0, blitz["dur"] - 5.2)),
+            (cinema["video"], 2.6),
+            (warp["video"], max(0.0, warp["dur"] - 5.2)),
+        ],
+        pack["quad"], 5.2, quad_mp4,
+    )
+    outro_mp4 = tmp / "seg-outro.mp4"
+    make_still(pack["outro"], 4.4, outro_mp4)
 
-    def add_card(name: str, dur: float):
-        p = tmp / f"seg-{name}.mp4"
-        make_still_clip(cards[name], dur, p)
-        segments.append((name, p, dur))
+    segs = [duplex["video"], blitz["video"], cinema["video"], warp["video"], quad_mp4, outro_mp4]
+    concat = tmp / "concat.txt"
+    concat.write_text("\n".join(f"file '{p}'" for p in segs) + "\n")
+    video_only = tmp / "wow_v.mp4"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat), "-c:v", "copy", str(video_only)], check=True)
+    total_dur = probe(video_only)
 
-    add_card("intro", 4.0)
-    add_card("act-duplex", 2.8)
-    segments.append(("duplex", duplex["video"], duplex["dur"]))
-    add_card("act-vision", 2.8)
-    segments.append(("vision", vision["video"], vision["dur"]))
-    add_card("act-256k", 2.8)
-    segments.append(("niah", niah["video"], niah["dur"]))
-    add_card("benchmarks", 5.2)
-    add_card("outro", 4.5)
-
-    concat_list = tmp / "wow_concat.txt"
-    with open(concat_list, "w") as f:
-        for _, p, _ in segments:
-            f.write(f"file '{p}'\n")
-
-    video_only = tmp / "wow_video.mp4"
+    # Studio soundtrack from SparkScore (starting right on the energetic drop at 16.0 s!)
+    n = int(round(total_dur * SR))
+    bed_wav = tmp / "music_bed.wav"
     subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list),
-         "-c:v", "copy", str(video_only)],
+        [FFMPEG, "-y", "-loglevel", "error", "-ss", "16.0", "-t", f"{total_dur:.3f}", "-i", str(music_path),
+         "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(bed_wav)],
         check=True,
     )
-    total_dur = probe_duration(video_only)
-    bed = synth_ambient_bed(total_dur)
-    n_samples = len(bed)
+    with wave.open(str(bed_wav), "rb") as w:
+        bed = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
+    if len(bed) < n:
+        pad = np.zeros((n, 2), dtype=np.float32)
+        pad[:len(bed)] = bed
+        bed = pad
+    else:
+        bed = bed[:n].copy()
 
-    # Track exact segment start times so we duck music & layer real duplex speech + subtle chimes!
-    cur = 0.0
-    duplex_start = 0.0
-    duplex_dur = 0.0
-    chime_times: list[float] = []
-    for name, p, _ in segments:
-        d = probe_duration(p)
-        if name in ("intro", "act-duplex", "act-vision", "act-256k", "benchmarks", "outro"):
-            chime_times.append(cur + 0.05)
-        if name == "duplex":
-            duplex_start = cur
-            duplex_dur = d
-        cur += d
-
-    # Smooth duck envelope (-13 dB) under Act I real duplex speech
-    env = np.ones(n_samples, dtype=np.float32)
-    d0 = int(round(duplex_start * SR))
-    d1 = min(n_samples, int(round((duplex_start + duplex_dur) * SR)))
-    ramp = int(0.45 * SR)
-    if d1 > d0:
-        env[d0:d1] = 0.22
-        if d0 >= ramp:
-            env[d0 - ramp : d0] = np.linspace(1.0, 0.22, ramp, dtype=np.float32)
-        if d1 + ramp <= n_samples:
-            env[d1 : d1 + ramp] = np.linspace(0.22, 1.0, ramp, dtype=np.float32)
+    # Smoothly duck studio track to -15 dB under Act I live English conversation, then swell to full energy!
+    d_dur = probe(duplex["video"])
+    d1 = min(n, int(round(d_dur * SR)))
+    ramp = int(0.55 * SR)
+    env = np.ones(n, dtype=np.float32) * 0.85
+    env[:d1] = 0.16
+    if d1 + ramp <= n:
+        env[d1 : d1 + ramp] = np.linspace(0.16, 0.85, ramp, dtype=np.float32)
 
     mix = bed * env[:, None]
 
-    # Overlay real duplex stereo voice (user + real 24 kHz Token2Wav AI speech!)
+    # Mix live Act I English dialogue + real 24 kHz Token2Wav English voice right on top!
     with wave.open(str(duplex["voice_wav"]), "rb") as w:
         vpcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
-    i1 = min(n_samples, d0 + len(vpcm))
-    if i1 > d0:
-        mix[d0:i1] += vpcm[: i1 - d0] * 1.05
+    vlen = min(n, len(vpcm))
+    mix[:vlen] += vpcm[:vlen] * 1.10
 
-    # Subtle crystalline chimes on act cards
-    for ct in chime_times:
-        ch = make_chime([293.66, 440.00, 587.33])
-        c0 = int(round(ct * SR))
-        c1 = min(n_samples, c0 + len(ch))
-        if c1 > c0:
-            mix[c0:c1] += ch[: c1 - c0]
-
-    # Clean fade-in / fade-out
-    fi, fo = min(n_samples, int(0.25 * SR)), min(n_samples, int(0.55 * SR))
+    fi, fo = min(n, int(0.15 * SR)), min(n, int(1.10 * SR))
     mix[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
     mix[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
-    mix = np.clip(mix, -0.97, 0.97)
 
-    raw_wav = tmp / "wow_audio_raw.wav"
-    with wave.open(str(raw_wav), "wb") as w:
-        w.setnchannels(2)
-        w.setsampwidth(2)
-        w.setframerate(SR)
-        w.writeframes((mix * 32767.0).astype(np.int16).tobytes())
+    raw = tmp / "mix_raw.wav"
+    with wave.open(str(raw), "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes((np.clip(mix, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
 
-    master_wav = tmp / "wow_audio_master.wav"
-    subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-i", str(raw_wav),
-         "-af", "loudnorm=I=-15:TP=-1.5:LRA=11", "-ar", str(SR), "-ac", "2", str(master_wav)],
-        check=True,
-    )
+    master = tmp / "mix_master.wav"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(raw), "-af", "loudnorm=I=-14:TP=-1.5:LRA=9", "-ar", str(SR), "-ac", "2", str(master)], check=True)
 
     wow_1080 = OUT / "sparkomni-wow.mp4"
-    subprocess.run(
-        [FFMPEG, "-y", "-loglevel", "error", "-i", str(video_only), "-i", str(master_wav),
-         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
-         str(wow_1080)],
-        check=True,
-    )
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(video_only), "-i", str(master), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(wow_1080)], check=True)
     print(f"[WOW ] {wow_1080}: {total_dur:.1f}s ({wow_1080.stat().st_size / (1024*1024):.1f} MB)")
 
     wow_720 = OUT / "sparkomni-wow-share.mp4"
@@ -667,43 +685,43 @@ def assemble_wow(cards: dict[str, pathlib.Path], duplex: dict[str, Any], vision:
     print(f"[720p] {wow_720}: {total_dur:.1f}s ({wow_720.stat().st_size / (1024*1024):.1f} MB)")
 
     DOCS_ASSETS.mkdir(parents=True, exist_ok=True)
-    make_gif(duplex["final"], 1.0, 9.5, 9, DOCS_ASSETS / "demo-duplex.gif")
-    make_gif(vision["video"], 0.8, 9.0, 9, DOCS_ASSETS / "demo-vision.gif")
-    make_gif(niah["video"], max(0.0, niah["dur"] - 11.5), 10.5, 8, DOCS_ASSETS / "demo-256k.gif")
+    make_gif(duplex["final"], 0.4, 9.5, 9, DOCS_ASSETS / "demo-duplex.gif")
+    make_gif(blitz["video"], 0.5, 9.0, 9, DOCS_ASSETS / "demo-vision.gif")
+    make_gif(warp["video"], 0.5, 8.0, 9, DOCS_ASSETS / "demo-256k.gif")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base", default="http://127.0.0.1:18080")
+    ap.add_argument("--music", default=str(DEFAULT_MUSIC))
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
-    # Warm BOTH the GB10 Glitter engine AND Token2Wav 24 kHz vocoder before filming!
+    # Warm BOTH GB10 Glitter SM121 AND English Token2Wav 24 kHz vocoder before filming!
     http_post(f"{args.base}/v1/chat/completions", {
         "model": "sparkomni",
         "messages": [{"role": "user", "content": "Say OK."}],
-        "max_tokens": 8,
-        "temperature": 0.0,
+        "max_tokens": 8, "temperature": 0.0,
     })
     try:
         req = urllib.request.Request(
             f"{args.base}/v1/audio/speak",
             data=json.dumps({"audio_codes": [100] * 25, "reset": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            headers={"Content-Type": "application/json"}, method="POST",
         )
         with urllib.request.urlopen(req, timeout=30.0) as r:
             r.read()
     except Exception:
         pass
 
-    with tempfile.TemporaryDirectory(prefix="sparkomni-demo-") as td:
+    with tempfile.TemporaryDirectory(prefix="sparkomni-launch-") as td:
         tmp = pathlib.Path(td)
-        cards = asyncio.run(render_title_cards(tmp))
-        duplex = asyncio.run(record_duplex_scene(args.base, tmp))
-        vision = asyncio.run(record_vision_spec_scene(args.base, tmp))
-        niah = asyncio.run(record_256k_niah_scene(args.base, tmp))
-        assemble_wow(cards, duplex, vision, niah, tmp)
+        pack = asyncio.run(render_pack_pngs(tmp))
+        duplex = asyncio.run(record_duplex_en(args.base, tmp))
+        blitz = asyncio.run(record_blitz_en(args.base, tmp))
+        cinema = asyncio.run(record_cinema_en(args.base, tmp))
+        warp = asyncio.run(record_warp_256k(args.base, tmp))
+        assemble_wow(duplex, blitz, cinema, warp, pack, pathlib.Path(args.music), tmp)
     return 0
 
 
