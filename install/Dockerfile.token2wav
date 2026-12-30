@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Lightweight Token2Wav 24 kHz causal vocoder container for SparkOmni on GB10 (SM121).
+ARG BASE_IMAGE=sparkglm/drafter-training-base:20260923
+FROM ${BASE_IMAGE}
+
+RUN pip install --no-cache-dir \
+    "minicpmo-utils>=2.0.5" \
+    "step-audio2>=1.0.0" \
+    onnxruntime \
+    scipy \
+    soundfile \
+    pyyaml \
+    hyperpyyaml \
+    librosa \
+    conformer \
+    diffusers \
+    inflect \
+    wetext || \
+    pip install --no-cache-dir --no-deps "minicpmo-utils>=2.0.5" onnxruntime scipy soundfile pyyaml
+
+WORKDIR /app
+COPY gateway/token2wav_service.py /app/token2wav_service.py
+ENTRYPOINT ["python3", "/app/token2wav_service.py"]

@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<title>SparkOmni — Full-Duplex Omni Studio</title>
+<style>
+:root {
+  --bg: #06080f;
+  --surface: rgba(18, 22, 34, .72);
+  --surface-2: rgba(28, 34, 50, .66);
+  --ink: #f4f6fb;
+  --soft: #c9cfdb;
+  --mute: #8d95a8;
+  --faint: #5d6578;
+  --cyan: #22d3ee;
+  --violet: #8b70f6;
+  --green: #34d399;
+  --red: #f04452;
+  --amber: #fbbf24;
+  --line: rgba(255, 255, 255, .12);
+  --line-2: rgba(255, 255, 255, .22);
+  --ease: cubic-bezier(.2, .75, .15, 1);
+  --font: "Inter", "SF Pro Display", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 15.5px/1.45 var(--font);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+button:disabled { cursor: default; opacity: .42; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+[hidden] { display: none !important; }
+svg { display: block; }
+
+/* ---- Ambient SparkLive-derived stage & aura ---- */
+#backdrop {
+  position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 0;
+}
+.aura {
+  position: absolute; left: 50%; top: 52%; width: min(1120px, 95vw); height: min(760px, 84vh);
+  transform: translate(-50%, -50%) scale(var(--aura-scale, 1));
+  filter: blur(84px); opacity: var(--aura-op, .78);
+  transition: transform .45s var(--ease), opacity .6s ease;
+}
+.aura i { position: absolute; border-radius: 50%; transition: opacity .4s ease, transform .4s ease; }
+.aura .c {
+  left: 6%; top: 14%; width: 52%; height: 74%;
+  background: radial-gradient(closest-side, rgba(34, 211, 238, .78), rgba(34, 211, 238, 0));
+}
+.aura .v {
+  right: 6%; top: 12%; width: 52%; height: 76%;
+  background: radial-gradient(closest-side, rgba(139, 112, 246, .84), rgba(139, 112, 246, 0));
+}
+.aura .g {
+  left: 28%; bottom: 4%; width: 44%; height: 50%; opacity: 0;
+  background: radial-gradient(closest-side, rgba(52, 211, 153, .75), rgba(52, 211, 153, 0));
+}
+body.speaking .aura { --aura-scale: 1.07; --aura-op: .96; }
+body.speaking .aura .g { opacity: .68; }
+body.barge .aura .v { background: radial-gradient(closest-side, rgba(240, 68, 82, .85), rgba(240, 68, 82, 0)); }
+#motes { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+
+/* ---- Top header chrome ---- */
+header {
+  position: fixed; inset: 0 0 auto 0; height: 74px;
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 0 28px; z-index: 30;
+}
+.brand {
+  display: flex; align-items: center; gap: 11px; font-size: 20px; font-weight: 600;
+  letter-spacing: -.015em; white-space: nowrap;
+}
+.brand-badge {
+  font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase;
+  padding: 3px 8px; border-radius: 99px;
+  background: linear-gradient(90deg, rgba(34,211,238,.18), rgba(139,112,246,.22));
+  border: 1px solid rgba(34,211,238,.36); color: #bff6ff;
+}
+.mode-switch {
+  display: flex; gap: 4px; padding: 4px; border-radius: 99px;
+  background: rgba(20, 25, 38, .72); border: 1px solid var(--line);
+  backdrop-filter: blur(22px);
+}
+.mode-switch button {
+  padding: 7px 16px; border-radius: 99px; font-size: 14px; font-weight: 500;
+  color: var(--soft); transition: background .25s, color .25s;
+}
+.mode-switch button.on { background: #fff; color: #090d16; }
+.header-right { display: flex; align-items: center; gap: 10px; }
+.pill {
+  display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 99px;
+  font-size: 13.5px; background: rgba(22, 27, 40, .72); border: 1px solid var(--line);
+  backdrop-filter: blur(20px); color: var(--soft); white-space: nowrap;
+}
+.pill code { font: 600 12.5px var(--mono); color: #fff; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+.dot.ok { background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.75); }
+.dot.busy { background: var(--cyan); box-shadow: 0 0 10px rgba(34,211,238,.8); animation: blink 1s ease-in-out infinite; }
+.dot.warn { background: var(--amber); }
+.dot.bad { background: var(--red); }
+@keyframes blink { 50% { opacity: .28; } }
+.icon-btn {
+  width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(255,255,255,.07); border: 1px solid var(--line); color: var(--soft);
+  transition: background .2s, color .2s, transform .2s;
+}
+.icon-btn:hover { background: rgba(255,255,255,.16); color: #fff; transform: scale(1.04); }
+.icon-btn svg { width: 19px; height: 19px; }
+
+/* ---- Glass panels ---- */
+.glass {
+  background: linear-gradient(160deg, rgba(255,255,255,.11), rgba(255,255,255,.035) 65%);
+  border: 1px solid var(--line-2);
+  backdrop-filter: blur(28px) saturate(1.25);
+  box-shadow: 0 28px 80px rgba(0,0,0,.48), inset 0 1px 0 rgba(255,255,255,.12);
+  border-radius: 22px;
+}
+
+/* ---- Main workspace ---- */
+main {
+  position: fixed; inset: 74px 0 0 0; z-index: 10;
+  transition: padding-right .55s var(--ease);
+}
+body.drawer main { padding-right: min(410px, 92vw); }
+
+.view {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity .35s ease, visibility 0s .35s;
+}
+body[data-mode=duplex] #viewDuplex,
+body[data-mode=chat] #viewChat {
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: opacity .45s ease .08s;
+}
+
+/* ======== VIEW 1: LIVE FULL-DUPLEX OMNI ROOM ======== */
+#viewDuplex {
+  align-items: center; justify-content: space-between;
+  padding: 12px 28px 26px; gap: 14px;
+}
+.duplex-top-hud {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center;
+}
+.metric-chip {
+  display: flex; align-items: center; gap: 7px; padding: 6px 13px; border-radius: 99px;
+  background: rgba(14, 18, 30, .72); border: 1px solid var(--line);
+  font: 500 12.5px var(--mono); color: var(--soft);
+}
+.metric-chip b { color: #fff; font-weight: 600; }
+.metric-chip.cyan b { color: var(--cyan); }
+.metric-chip.green b { color: var(--green); }
+.metric-chip.violet b { color: #c4b5fd; }
+
+.duplex-stage {
+  position: relative; flex: 1; min-height: 0; width: 100%; max-width: 1080px;
+  display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: center;
+}
+.stage-card {
+  position: relative; height: min(460px, 52vh); border-radius: 26px; overflow: hidden;
+  background: rgba(10, 14, 24, .76); border: 1px solid var(--line-2);
+  box-shadow: 0 24px 70px rgba(0,0,0,.55);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+}
+.stage-label {
+  position: absolute; top: 14px; left: 16px; z-index: 4;
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 99px;
+  background: rgba(6, 8, 15, .72); border: 1px solid var(--line); backdrop-filter: blur(12px);
+  font: 600 11.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--soft);
+}
+.stage-sub {
+  position: absolute; top: 14px; right: 16px; z-index: 4;
+  padding: 5px 11px; border-radius: 99px;
+  background: rgba(6, 8, 15, .72); border: 1px solid var(--line);
+  font: 600 11.5px var(--mono); color: var(--cyan);
+}
+#camVideo, #demoVideo {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+}
+#camVideo { transform: scaleX(-1); }
+.cam-empty {
+  text-align: center; padding: 24px; color: var(--mute); max-width: 300px;
+}
+.cam-empty svg { width: 46px; height: 46px; margin: 0 auto 12px; opacity: .55; }
+
+/* Omni Orb + Live Dual Waveform Canvas */
+#orbCanvas { width: 100%; height: 100%; display: block; }
+.pspeak-wrap {
+  position: absolute; left: 18px; right: 18px; bottom: 16px; z-index: 4;
+  padding: 10px 14px; border-radius: 14px;
+  background: rgba(6, 8, 15, .76); border: 1px solid var(--line); backdrop-filter: blur(14px);
+}
+.pspeak-row {
+  display: flex; justify-content: space-between; align-items: center;
+  font: 600 12px var(--mono); margin-bottom: 7px;
+}
+.pspeak-state { color: var(--cyan); letter-spacing: .07em; }
+body.speaking .pspeak-state { color: var(--green); }
+body.barge .pspeak-state { color: var(--red); }
+.pspeak-bar {
+  height: 7px; border-radius: 99px; background: rgba(255,255,255,.1); overflow: hidden;
+  position: relative;
+}
+.pspeak-fill {
+  height: 100%; width: 0%; border-radius: 99px;
+  background: linear-gradient(90deg, var(--cyan), var(--violet), var(--green));
+  transition: width .22s var(--ease);
+}
+.pspeak-thresh {
+  position: absolute; top: -2px; bottom: -2px; width: 2px; background: rgba(255,255,255,.8);
+  left: 50%;
+}
+
+/* Live Caption Banner */
+#captionBox {
+  width: min(920px, 94vw); min-height: 58px; padding: 12px 22px; border-radius: 16px;
+  background: rgba(10, 14, 24, .78); border: 1px solid var(--line);
+  backdrop-filter: blur(18px); text-align: center;
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+}
+#captionText {
+  font-size: clamp(17px, 1.9vw, 23px); font-weight: 450; color: #fff; line-height: 1.35;
+}
+#captionText.dim { color: var(--mute); font-size: 15.5px; }
+
+/* Floating SparkLive Dock */
+.dock {
+  display: flex; align-items: center; gap: 11px; padding: 9px 12px; border-radius: 99px;
+  background: rgba(22, 27, 40, .74); border: 1px solid var(--line-2);
+  backdrop-filter: blur(26px); box-shadow: 0 18px 50px rgba(0,0,0,.5);
+}
+.db {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(255,255,255,.11); color: #fff;
+  transition: background .2s, transform .2s, color .2s;
+}
+.db:hover:not(:disabled) { background: rgba(255,255,255,.22); transform: scale(1.06); }
+.db svg { width: 21px; height: 21px; }
+.db.on { background: #fff; color: #090d16; }
+.db.primary { width: auto; padding: 0 22px; border-radius: 99px; gap: 8px; display: flex; font-weight: 600; font-size: 14.5px; background: linear-gradient(90deg, var(--cyan), var(--violet)); color: #050811; }
+.db.primary.live { background: var(--red); color: #fff; }
+.db.barge { background: rgba(251, 191, 36, .18); border: 1px solid rgba(251, 191, 36, .55); color: var(--amber); }
+.db.barge:hover:not(:disabled) { background: var(--amber); color: #090d16; }
+.dock-sep { width: 1px; height: 26px; background: var(--line); margin: 0 2px; }
+
+/* ======== VIEW 2: OMNI CHAT & 256K WORKBENCH ======== */
+#viewChat {
+  align-items: center; padding: 10px 24px 20px; gap: 12px;
+}
+.ctx-strip {
+  width: min(980px, 100%); display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 10px 16px; border-radius: 16px; background: rgba(14, 18, 30, .74); border: 1px solid var(--line);
+}
+.ctx-meter { flex: 1; min-width: 220px; }
+.ctx-meter-top {
+  display: flex; justify-content: space-between; font: 600 12px var(--mono); color: var(--soft); margin-bottom: 5px;
+}
+.ctx-track { height: 6px; border-radius: 99px; background: rgba(255,255,255,.1); overflow: hidden; }
+.ctx-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--violet)); transition: width .35s var(--ease); }
+.quick-bench { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.chip {
+  padding: 6px 12px; border-radius: 99px; font: 500 12.5px var(--mono);
+  background: rgba(255,255,255,.09); border: 1px solid var(--line); color: var(--soft);
+  transition: background .2s, color .2s, border-color .2s;
+}
+.chip:hover:not(:disabled) { background: rgba(34,211,238,.18); border-color: rgba(34,211,238,.45); color: #fff; }
+.chip.on { background: #fff; color: #090d16; border-color: #fff; }
+
+.chat-scroll {
+  width: min(980px, 100%); flex: 1; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 14px; padding: 6px 4px 12px;
+  scrollbar-width: thin;
+}
+.msg {
+  max-width: 86%; padding: 14px 18px; border-radius: 18px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word;
+}
+.msg.user {
+  align-self: flex-end; background: linear-gradient(135deg, rgba(34,211,238,.2), rgba(139,112,246,.22));
+  border: 1px solid rgba(34,211,238,.32); color: #fff;
+}
+.msg.assistant {
+  align-self: flex-start; background: rgba(16, 21, 34, .82); border: 1px solid var(--line);
+  color: var(--ink);
+}
+.msg .att-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.msg .att-thumb { max-height: 140px; border-radius: 10px; border: 1px solid var(--line-2); }
+.msg .att-tag {
+  font: 500 12px var(--mono); padding: 4px 9px; border-radius: 8px;
+  background: rgba(255,255,255,.1); color: #bff6ff;
+}
+.msg .think-box {
+  margin-bottom: 10px; padding: 8px 12px; border-radius: 10px;
+  background: rgba(255,255,255,.04); border-left: 2px solid var(--violet);
+  font-size: 13.5px; color: var(--mute);
+}
+.msg .meta {
+  margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,.08);
+  display: flex; gap: 10px; flex-wrap: wrap; font: 500 11.5px var(--mono); color: var(--mute);
+}
+.msg .meta b { color: var(--cyan); font-weight: 600; }
+.msg .meta .pass { color: var(--green); font-weight: 700; }
+
+.composer {
+  width: min(980px, 100%); padding: 10px 12px; border-radius: 20px;
+  background: rgba(16, 21, 34, .84); border: 1px solid var(--line-2);
+  backdrop-filter: blur(24px); display: flex; flex-direction: column; gap: 8px;
+}
+.pending-atts { display: flex; gap: 8px; flex-wrap: wrap; }
+.pending-atts:empty { display: none; }
+.att-pill {
+  display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px;
+  background: rgba(34,211,238,.16); border: 1px solid rgba(34,211,238,.4);
+  font: 500 12px var(--mono); color: #dffbff;
+}
+.composer-row { display: flex; align-items: center; gap: 8px; }
+.composer-row input {
+  flex: 1; min-width: 0; background: none; border: 0; outline: 0; font-size: 15.5px; padding: 6px 8px;
+}
+.composer-row input::placeholder { color: var(--mute); }
+.send-btn {
+  height: 40px; padding: 0 20px; border-radius: 99px; font-weight: 600; font-size: 14px;
+  background: #fff; color: #090d16; transition: transform .18s;
+}
+.send-btn:hover:not(:disabled) { transform: scale(1.03); }
+
+/* ======== SLIDE-OUT SPARKLIVE GLASS DRAWER ======== */
+#drawer {
+  position: fixed; top: 82px; right: 20px; bottom: 20px; width: min(390px, 92vw);
+  display: flex; flex-direction: column; z-index: 35;
+  transform: translateX(calc(100% + 44px)); transition: transform .55s var(--ease);
+}
+body.drawer #drawer { transform: none; }
+.tabs { display: flex; gap: 16px; padding: 16px 20px 0; border-bottom: 1px solid var(--line); }
+.tabs button {
+  padding-bottom: 11px; font-size: 12px; font-weight: 600; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--mute); border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.tabs button.on { color: #fff; border-color: var(--cyan); }
+.tabs .x { margin-left: auto; font-size: 18px; color: var(--soft); padding: 0 4px 10px; }
+.pane { flex: 1; overflow-y: auto; padding: 18px 20px 22px; scrollbar-width: thin; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 9px 14px; margin: 0 0 18px; font-size: 13.5px; }
+.kv dt { color: var(--mute); }
+.kv dd { margin: 0; text-align: right; font: 600 12.5px var(--mono); color: #fff; }
+.field { display: block; margin-bottom: 14px; font-size: 13.5px; color: var(--soft); }
+.field textarea, .field input[type=text], .field input[type=number] {
+  display: block; width: 100%; margin-top: 6px; padding: 9px 11px; border-radius: 10px;
+  background: rgba(0,0,0,.32); border: 1px solid var(--line-2); color: #fff; outline: 0;
+}
+.field input[type=range] { width: 100%; margin-top: 6px; accent-color: var(--cyan); }
+.log-item {
+  padding: 9px 11px; margin-bottom: 8px; border-radius: 11px;
+  background: rgba(0,0,0,.28); border: 1px solid rgba(255,255,255,.07); font-size: 13px;
+}
+.log-item .lh { display: flex; justify-content: space-between; font: 600 11.5px var(--mono); margin-bottom: 4px; }
+.log-item .lh.speak { color: var(--green); }
+.log-item .lh.listen { color: var(--cyan); }
+.log-item .lh.barge { color: var(--red); }
+
+#toast {
+  position: fixed; left: 50%; top: 82px; transform: translate(-50%, -12px);
+  padding: 10px 18px; border-radius: 12px; background: rgba(42, 16, 22, .9);
+  border: 1px solid rgba(240, 68, 82, .55); font-size: 14px; z-index: 60;
+  opacity: 0; visibility: hidden; transition: opacity .25s, transform .25s, visibility 0s .25s;
+}
+#toast.on { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+
+@media (max-width: 900px) {
+  .duplex-stage { grid-template-columns: 1fr; }
+  .stage-card { height: 28vh; }
+  header { padding: 0 14px; }
+  .brand-badge { display: none; }
+}
+</style>
+</head>
+<body data-mode="duplex">
+
+<div id="backdrop" aria-hidden="true">
+  <div class="aura"><i class="c"></i><i class="v"></i><i class="g"></i></div>
+</div>
+<canvas id="motes" aria-hidden="true"></canvas>
+
+<header>
+  <div class="brand">
+    <svg width="32" height="32" viewBox="0 0 36 36" fill="none" stroke="url(#grad)" stroke-width="2.2" stroke-linecap="round">
+      <defs>
+        <linearGradient id="grad" x1="0" y1="0" x2="36" y2="36">
+          <stop offset="0%" stop-color="#22d3ee" />
+          <stop offset="100%" stop-color="#8b70f6" />
+        </linearGradient>
+      </defs>
+      <circle cx="18" cy="18" r="13.5" />
+      <path d="M18 8v20M8 18h20M11.5 11.5l13 13M24.5 11.5l-13 13" opacity=".65" />
+      <circle cx="18" cy="18" r="4.2" fill="#22d3ee" stroke="none" />
+    </svg>
+    <span>SparkOmni</span>
+    <span class="brand-badge">Glitter SM121</span>
+  </div>
+
+  <nav class="mode-switch" aria-label="Workspace mode">
+    <button id="mDuplex" class="on">Live Duplex</button>
+    <button id="mChat">Omni Chat · 256K</button>
+  </nav>
+
+  <div class="header-right">
+    <div class="pill" id="statusPill">
+      <i class="dot busy" id="statusDot"></i>
+      <span id="statusText">Connecting…</span>
+    </div>
+    <button class="icon-btn" id="btnDrawer" title="Engine & Telemetry" aria-label="Inspector">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main>
+  <!-- VIEW 1: LIVE FULL-DUPLEX OMNI-TO-OMNI STAGE -->
+  <section class="view" id="viewDuplex">
+    <div class="duplex-top-hud" id="duplexHud">
+      <div class="metric-chip cyan">Vision <b id="mVis">—</b></div>
+      <div class="metric-chip cyan">Audio <b id="mAud">—</b></div>
+      <div class="metric-chip">Prefill <b id="mPf">—</b></div>
+      <div class="metric-chip violet">Decode <b id="mDec">—</b></div>
+      <div class="metric-chip violet">TTS <b id="mTts">—</b></div>
+      <div class="metric-chip green">Vocoder <b id="mVoc">—</b></div>
+      <div class="metric-chip green">Unit <b id="mUnit">0</b></div>
+    </div>
+
+    <div class="duplex-stage">
+      <!-- Left Card: Live Camera / Video Input -->
+      <div class="stage-card">
+        <div class="stage-label"><i class="dot" id="camDot"></i><span>Eye · 1 Hz Visual Stream</span></div>
+        <div class="stage-sub" id="camRes">448×448 · M-RoPE</div>
+        <video id="camVideo" playsinline autoplay muted hidden></video>
+        <video id="demoVideo" playsinline muted hidden></video>
+        <div class="cam-empty" id="camEmpty">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2" y="6" width="14" height="12" rx="2.5" />
+            <path d="M16 10l6-3v10l-6-3z" />
+          </svg>
+          <div>Enable camera or load a video clip to stream live frames alongside 16 kHz audio.</div>
+        </div>
+      </div>
+
+      <!-- Right Card: SparkOmni Living Orb + Acoustic Spectrum + P(speak) -->
+      <div class="stage-card">
+        <div class="stage-label"><i class="dot ok" id="orbDot"></i><span id="orbLabel">SparkOmni · MiniCPM-o 5.5</span></div>
+        <div class="stage-sub" id="codecBadge">25 Hz Acoustic LM</div>
+        <canvas id="orbCanvas"></canvas>
+        <div class="pspeak-wrap">
+          <div class="pspeak-row">
+            <span class="pspeak-state" id="pspeakState">IDLE — READY FOR FULL DUPLEX</span>
+            <span id="pspeakVal">P(speak) = 0.00</span>
+          </div>
+          <div class="pspeak-bar">
+            <div class="pspeak-fill" id="pspeakFill"></div>
+            <div class="pspeak-thresh" id="pspeakThresh"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="captionBox">
+      <div id="captionText" class="dim">Press Start Duplex to stream live camera + microphone at 1 Hz TDM with instant barge-in.</div>
+    </div>
+
+    <div class="dock">
+      <button class="db primary" id="btnCall">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+        <span id="btnCallText">Start Duplex</span>
+      </button>
+      <div class="dock-sep"></div>
+      <button class="db on" id="btnMic" title="Toggle Microphone (16 kHz PCM)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/></svg>
+      </button>
+      <button class="db on" id="btnCam" title="Toggle Camera (1 Hz JPEG)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/></svg>
+      </button>
+      <button class="db" id="btnLoadMedia" title="Stream a local Video or Audio file into Duplex">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </button>
+      <input type="file" id="duplexFile" accept="video/*,audio/*,image/*" hidden />
+      <button class="db barge" id="btnBarge" title="Instant Lock-Free Barge-In">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      </button>
+      <button class="db on" id="btnAudioOut" title="Toggle Spoken Audio Output">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9.5 9.5 0 0 1 0 14"/></svg>
+      </button>
+      <button class="db" id="btnResetDuplex" title="Reset Duplex Session">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- VIEW 2: OMNI CHAT & 256K LONG-CONTEXT WORKBENCH -->
+  <section class="view" id="viewChat">
+    <div class="ctx-strip">
+      <div class="ctx-meter">
+        <div class="ctx-meter-top">
+          <span>KV Context · Bank 0</span>
+          <span id="ctxLabel">0 / 262,144 tokens</span>
+        </div>
+        <div class="ctx-track"><div class="ctx-fill" id="ctxFill"></div></div>
+      </div>
+      <div class="quick-bench">
+        <button class="chip on" id="togDspark" title="DSpark-15 Speculative Decoding">DSpark-15 ON</button>
+        <button class="chip" id="togThink" title="Chain-of-thought reasoning">Think OFF</button>
+        <button class="chip" data-niah="16384">NIAH 16K</button>
+        <button class="chip" data-niah="65536">NIAH 64K</button>
+        <button class="chip" data-niah="131072">NIAH 131K</button>
+        <button class="chip" data-niah="245000">NIAH 245K</button>
+        <button class="chip" id="btnResetChat">Reset KV</button>
+      </div>
+    </div>
+
+    <div class="chat-scroll" id="chatLog">
+      <div class="msg assistant">Welcome to <b>SparkOmni</b> — native SM121 MiniCPM-o 5.5 running on Glitter.<br>Drop an image, audio clip, or 256K document below, or click any <b>NIAH</b> button to watch 13,000+ tok/s flat prefill live.</div>
+    </div>
+
+    <form class="composer" id="chatForm">
+      <div class="pending-atts" id="pendingAtts"></div>
+      <div class="composer-row">
+        <button type="button" class="icon-btn" id="btnAttach" title="Attach image, audio WAV, or text/code document">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <input type="file" id="chatFile" accept="image/*,audio/*,.txt,.md,.py,.cpp,.c,.h,.hpp,.cu,.json,.csv,.js,.ts" multiple hidden />
+        <input id="chatInput" type="text" autocomplete="off" placeholder="Ask anything, drop HD images, audio clips, or a 256K codebase…" />
+        <button type="submit" class="send-btn" id="btnSend">Send</button>
+      </div>
+    </form>
+  </section>
+</main>
+
+<!-- SLIDE-OUT SPARKLIVE GLASS INSPECTOR DRAWER -->
+<aside class="glass" id="drawer">
+  <div class="tabs" id="drawerTabs">
+    <button data-tab="engine" class="on">Engine</button>
+    <button data-tab="duplex">Duplex</button>
+    <button data-tab="log">Log</button>
+    <button class="x" id="drawerClose" aria-label="Close">×</button>
+  </div>
+  <div class="pane" id="drawerPane"></div>
+</aside>
+
+<div id="toast" role="alert"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const ORIGIN = window.location.origin;
+
+  const state = {
+    mode: "duplex",
+    drawerTab: "engine",
+    health: null,
+    // Duplex state
+    live: false,
+    micOn: true,
+    camOn: true,
+    audioOutOn: true,
+    unitIndex: 0,
+    pSpeak: 0,
+    inLevel: 0,
+    outLevel: 0,
+    lastCodes: [],
+    systemPrompt: "You are SparkOmni, a sharp, warm, concise full-duplex omni assistant who sees through the camera and hears through the microphone in real time.",
+    speakThreshold: 0.50,
+    listenProbScale: 1.0,
+    maxSpeakTokens: 28,
+    duplexLog: [],
+    // Audio capture
+    audioCtx: null,
+    mediaStream: null,
+    pcmBuf: [],
+    pcmSampleRate: 48000,
+    // Playback
+    playQueue: [],
+    playingSource: null,
+    // Chat state
+    dspark: true,
+    thinking: false,
+    messages: [],
+    pendingFiles: [],
+    ctxUsed: 0,
+    maxCtx: 262144,
+    chatBusy: false,
+  };
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("on");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("on"), 3800);
+  }
+
+  // ---- Ambient floating motes (cloned from SparkLive) ----
+  const motesCanvas = $("motes");
+  const mctx = motesCanvas.getContext("2d");
+  const motes = Array.from({ length: 46 }, () => ({
+    x: Math.random(), y: Math.random(),
+    r: 0.8 + Math.random() * 2.1,
+    vx: (Math.random() - 0.5) * 0.00018,
+    vy: -0.00008 - Math.random() * 0.00024,
+    a: 0.14 + Math.random() * 0.42,
+    c: Math.random() > 0.5 ? "34,211,238" : "139,112,246",
+  }));
+  function resizeCanvases() {
+    motesCanvas.width = window.innerWidth;
+    motesCanvas.height = window.innerHeight;
+    const oc = $("orbCanvas");
+    const rect = oc.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      oc.width = Math.round(rect.width * devicePixelRatio);
+      oc.height = Math.round(rect.height * devicePixelRatio);
+    }
+  }
+  window.addEventListener("resize", resizeCanvases);
+  resizeCanvases();
+
+  function drawFrame(now) {
+    const t = now * 0.001;
+    // Motes
+    mctx.clearRect(0, 0, motesCanvas.width, motesCanvas.height);
+    for (const m of motes) {
+      m.x = (m.x + m.vx + 1) % 1;
+      m.y = (m.y + m.vy + 1) % 1;
+      mctx.beginPath();
+      mctx.arc(m.x * motesCanvas.width, m.y * motesCanvas.height, m.r, 0, Math.PI * 2);
+      mctx.fillStyle = `rgba(${m.c},${m.a})`;
+      mctx.fill();
+    }
+
+    // Living Omni Orb + Dual Spectrum
+    const oc = $("orbCanvas");
+    const ctx = oc.getContext("2d");
+    const W = oc.width, H = oc.height;
+    if (W > 0 && H > 0) {
+      ctx.clearRect(0, 0, W, H);
+      const cx = W * 0.5, cy = H * 0.44;
+      const baseR = Math.min(W, H) * 0.21;
+      const speaking = document.body.classList.contains("speaking");
+      const energy = speaking ? Math.max(0.35, state.outLevel) : Math.max(0.08, state.inLevel);
+
+      // Outer harmonic audio ring
+      const bars = 64;
+      for (let i = 0; i < bars; i++) {
+        const ang = (i / bars) * Math.PI * 2 - Math.PI / 2;
+        const codeBoost = state.lastCodes.length ? ((state.lastCodes[i % state.lastCodes.length] % 97) / 97) : 0.3;
+        const wave = Math.sin(t * 4.2 + i * 0.45) * 0.5 + 0.5;
+        const len = baseR * (0.12 + energy * (0.34 + 0.35 * wave * codeBoost));
+        const r0 = baseR * 1.12;
+        const r1 = r0 + len;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+        ctx.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
+        ctx.strokeStyle = speaking ? `rgba(52,211,153,${0.45 + 0.45 * wave})` : `rgba(34,211,238,${0.32 + 0.5 * wave})`;
+        ctx.lineWidth = Math.max(2, W * 0.004);
+        ctx.lineCap = "round";
+        ctx.stroke();
+      }
+
+      // Glowing core orb
+      const pulse = baseR * (1.0 + 0.06 * Math.sin(t * 2.8) + energy * 0.14);
+      const grad = ctx.createRadialGradient(cx - pulse * 0.22, cy - pulse * 0.24, pulse * 0.08, cx, cy, pulse);
+      if (speaking) {
+        grad.addColorStop(0, "rgba(210, 255, 240, 0.96)");
+        grad.addColorStop(0.45, "rgba(52, 211, 153, 0.78)");
+        grad.addColorStop(0.82, "rgba(139, 112, 246, 0.42)");
+        grad.addColorStop(1, "rgba(6, 8, 15, 0)");
+      } else {
+        grad.addColorStop(0, "rgba(220, 250, 255, 0.94)");
+        grad.addColorStop(0.45, "rgba(34, 211, 238, 0.76)");
+        grad.addColorStop(0.82, "rgba(139, 112, 246, 0.36)");
+        grad.addColorStop(1, "rgba(6, 8, 15, 0)");
+      }
+      ctx.beginPath();
+      ctx.arc(cx, cy, pulse, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+    state.outLevel *= 0.94;
+    requestAnimationFrame(drawFrame);
+  }
+  requestAnimationFrame(drawFrame);
+
+  // ---- Mode switching & Drawer ----
+  function setMode(m) {
+    state.mode = m;
+    document.body.dataset.mode = m;
+    $("mDuplex").classList.toggle("on", m === "duplex");
+    $("mChat").classList.toggle("on", m === "chat");
+    setTimeout(resizeCanvases, 60);
+  }
+  $("mDuplex").onclick = () => setMode("duplex");
+  $("mChat").onclick = () => setMode("chat");
+
+  function toggleDrawer(open) {
+    const next = typeof open === "boolean" ? open : !document.body.classList.contains("drawer");
+    document.body.classList.toggle("drawer", next);
+    if (next) renderDrawer();
+    setTimeout(resizeCanvases, 350);
+  }
+  $("btnDrawer").onclick = () => toggleDrawer();
+  $("drawerClose").onclick = () => toggleDrawer(false);
+  $("drawerTabs").onclick = (e) => {
+    const b = e.target.closest("button[data-tab]");
+    if (!b) return;
+    state.drawerTab = b.dataset.tab;
+    for (const x of $("drawerTabs").querySelectorAll("button[data-tab]")) x.classList.toggle("on", x === b);
+    renderDrawer();
+  };
+
+  function fmtGiB(bytes) {
+    if (!bytes) return "—";
+    return (bytes / (1024 ** 3)).toFixed(2) + " GiB";
+  }
+
+  function renderDrawer() {
+    const pane = $("drawerPane");
+    if (state.drawerTab === "engine") {
+      const h = state.health || {};
+      const eng = h.engine || {};
+      const t2w = h.token2wav || {};
+      pane.innerHTML = `
+        <dl class="kv">
+          <dt>Model</dt><dd>${eng.model || h.model || "minicpm-o-5.5"}</dd>
+          <dt>Max Context</dt><dd>${(eng.max_ctx || 262144).toLocaleString()} tok</dd>
+          <dt>Prefill Chunk</dt><dd>${(eng.prefill_chunk || 16384).toLocaleString()} tok</dd>
+          <dt>Weights</dt><dd>${fmtGiB(eng.weight_bytes)}</dd>
+          <dt>KV + FP8 Shadow</dt><dd>${fmtGiB(eng.kv_bytes)}</dd>
+          <dt>Scratch</dt><dd>${eng.scratch_bytes ? (eng.scratch_bytes / (1024 ** 2)).toFixed(1) + " MiB" : "—"}</dd>
+          <dt>DSpark-15</dt><dd>${eng.dspark_loaded ? "ACTIVE" : "OFF"}</dd>
+          <dt>Whisper-24L</dt><dd>${eng.audio_loaded ? "ACTIVE" : "OFF"}</dd>
+          <dt>MiniCPMV4_7</dt><dd>${eng.vision_loaded ? "ACTIVE" : "OFF"}</dd>
+          <dt>MiniCPMTTS</dt><dd>${eng.tts_loaded ? "ACTIVE (25 Hz)" : "OFF"}</dd>
+          <dt>Token2Wav</dt><dd>${t2w.enabled ? "24 kHz LIVE" : "Codes + WebSpeech"}</dd>
+          <dt>CUDA Graphs</dt><dd>${eng.cuda_graphs ? "CAPTURED" : "Eager"}</dd>
+          <dt>Cold Load</dt><dd>${h.load_secs ? h.load_secs.toFixed(2) + " s" : "—"}</dd>
+        </dl>
+        <div class="field"><span style="color:var(--mute);font-size:12.5px">
+          Native C++20/CUDA SM121 Glitter engine. Persistent incremental FP8 KV shadow + exact 64-tok bounding-box Top-K sparse FA2 keeps prefill flat at 12.9K–13.6K tok/s through 262K.
+        </span></div>
+      `;
+    } else if (state.drawerTab === "duplex") {
+      pane.innerHTML = `
+        <label class="field">System Prompt
+          <textarea id="inpSys" rows="4">${state.systemPrompt}</textarea>
+        </label>
+        <label class="field">Speak Threshold: <b id="lblTh">${state.speakThreshold.toFixed(2)}</b>
+          <input type="range" id="inpTh" min="0.1" max="0.9" step="0.05" value="${state.speakThreshold}" />
+        </label>
+        <label class="field">Max Spoken Tokens / Tick: <b id="lblMst">${state.maxSpeakTokens}</b>
+          <input type="range" id="inpMst" min="8" max="64" step="4" value="${state.maxSpeakTokens}" />
+        </label>
+        <div class="field">Zero-Shot Voice Clone (Token2Wav WAV)
+          <div style="margin-top:8px;display:flex;gap:8px">
+            <button class="chip" id="btnUploadVoice">Upload 5s Reference WAV</button>
+            <input type="file" id="voiceFile" accept="audio/wav" hidden />
+          </div>
+        </div>
+      `;
+      $("inpSys").onchange = (e) => { state.systemPrompt = e.target.value; };
+      $("inpTh").oninput = (e) => {
+        state.speakThreshold = parseFloat(e.target.value);
+        $("lblTh").textContent = state.speakThreshold.toFixed(2);
+        $("pspeakThresh").style.left = `${state.speakThreshold * 100}%`;
+      };
+      $("inpMst").oninput = (e) => {
+        state.maxSpeakTokens = parseInt(e.target.value, 10);
+        $("lblMst").textContent = state.maxSpeakTokens;
+      };
+      $("btnUploadVoice").onclick = () => $("voiceFile").click();
+      $("voiceFile").onchange = async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        const dataUri = await fileToDataUri(f);
+        const r = await fetch(`${ORIGIN}/v1/duplex/voice`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ wav_b64: dataUri }),
+        });
+        if (r.ok) toast(`Voice cloned from ${f.name}`);
+        else toast("Token2Wav vocoder not enabled on gateway");
+      };
+    } else {
+      const items = state.duplexLog.slice().reverse().map((it) => `
+        <div class="log-item">
+          <div class="lh ${it.kind}"><span>Unit #${it.unit} · ${it.kind.toUpperCase()}</span><span>p=${it.p.toFixed(2)} · ${it.totalMs.toFixed(0)}ms</span></div>
+          <div>${it.text || "<span style='color:var(--mute)'>(listening…)</span>"}</div>
+        </div>
+      `).join("");
+      pane.innerHTML = items || `<div style="color:var(--mute);font-size:13.5px">No duplex ticks yet. Start a Live Duplex session or upload a video clip.</div>`;
+    }
+  }
+
+  // ---- Health Polling ----
+  async function pollHealth() {
+    try {
+      const r = await fetch(`${ORIGIN}/health`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const h = await r.json();
+      state.health = h;
+      const eng = h.engine || {};
+      state.maxCtx = eng.max_ctx || 262144;
+      $("statusDot").className = "dot " + (h.busy ? "busy" : "ok");
+      const t2wTag = h.token2wav?.enabled ? " · 24kHz Voice" : "";
+      $("statusText").textContent = h.busy ? "Inferring…" : `Ready · ${(state.maxCtx / 1024) | 0}K${t2wTag}`;
+      $("codecBadge").textContent = h.token2wav?.enabled ? "Token2Wav 24 kHz LIVE" : "25 Hz Acoustic Codes";
+      updateCtxMeter();
+      if (document.body.classList.contains("drawer") && state.drawerTab === "engine") renderDrawer();
+      window.__ready = true;
+    } catch {
+      $("statusDot").className = "dot bad";
+      $("statusText").textContent = "Server offline";
+    }
+  }
+  pollHealth();
+  setInterval(pollHealth, 2500);
+
+  // ---- PCM 16 kHz WAV Encoder ----
+  function encodeWav16k(floatChunks, srcRate) {
+    let totalLen = 0;
+    for (const c of floatChunks) totalLen += c.length;
+    if (totalLen === 0) return null;
+    const mono = new Float32Array(totalLen);
+    let off = 0;
+    for (const c of floatChunks) { mono.set(c, off); off += c.length; }
+    const targetRate = 16000;
+    const outLen = Math.max(1600, Math.round(totalLen * targetRate / srcRate));
+    const pcm = new Int16Array(outLen);
+    const ratio = totalLen / outLen;
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.min(totalLen - 1, Math.floor(i * ratio));
+      const s = Math.max(-1, Math.min(1, mono[idx]));
+      pcm[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    const buf = new ArrayBuffer(44 + pcm.byteLength);
+    const v = new DataView(buf);
+    const ws = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+    ws(0, "RIFF"); v.setUint32(4, 36 + pcm.byteLength, true); ws(8, "WAVE");
+    ws(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, targetRate, true); v.setUint32(28, targetRate * 2, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    ws(36, "data"); v.setUint32(40, pcm.byteLength, true);
+    new Int16Array(buf, 44).set(pcm);
+    let bin = "";
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return "data:audio/wav;base64," + btoa(bin);
+  }
+
+  function grabFrameJpeg(videoEl) {
+    if (!videoEl || videoEl.hidden || videoEl.readyState < 2 || !videoEl.videoWidth) return null;
+    const c = document.createElement("canvas");
+    const scale = Math.min(448 / videoEl.videoWidth, 448 / videoEl.videoHeight, 1);
+    c.width = Math.max(56, Math.round((videoEl.videoWidth * scale) / 56) * 56);
+    c.height = Math.max(56, Math.round((videoEl.videoHeight * scale) / 56) * 56);
+    c.getContext("2d").drawImage(videoEl, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", 0.86);
+  }
+
+  // ---- Audio Output Player (24 kHz Token2Wav WAV + Web Speech fallback) ----
+  function stopAudioOut() {
+    state.playQueue = [];
+    if (state.playingSource) {
+      try { state.playingSource.stop(); } catch {}
+      state.playingSource = null;
+    }
+    if (window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+    state.outLevel = 0;
+  }
+
+  async function playWavBase64(b64) {
+    if (!state.audioOutOn || !b64) return;
+    if (!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (state.audioCtx.state === "suspended") await state.audioCtx.resume();
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const audioBuf = await state.audioCtx.decodeAudioData(arr.buffer);
+    const src = state.audioCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(state.audioCtx.destination);
+    state.playingSource = src;
+    state.outLevel = 0.85;
+    src.onended = () => { if (state.playingSource === src) state.playingSource = null; };
+    src.start();
+  }
+
+  function speakFallback(text) {
+    if (!state.audioOutOn || !text || !window.speechSynthesis) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.08;
+    state.outLevel = 0.72;
+    window.speechSynthesis.speak(u);
+  }
+
+  // ---- Full-Duplex 1 Hz TDM Loop ----
+  async function startDuplex() {
+    try {
+      await fetch(`${ORIGIN}/v1/duplex/prepare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ system_prompt: state.systemPrompt, force_listen_count: 0 }),
+      });
+    } catch (e) {
+      toast("Cannot reach SparkOmni server");
+      return;
+    }
+
+    if ((state.micOn || state.camOn) && navigator.mediaDevices?.getUserMedia) {
+      try {
+        state.mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: state.micOn ? { echoCancellation: true, noiseSuppression: true } : false,
+          video: state.camOn ? { width: 640, height: 480 } : false,
+        });
+        if (state.camOn && state.mediaStream.getVideoTracks().length) {
+          $("camVideo").srcObject = state.mediaStream;
+          $("camVideo").hidden = false;
+          $("demoVideo").hidden = true;
+          $("camEmpty").hidden = true;
+          $("camDot").className = "dot ok";
+        }
+        if (state.micOn && state.mediaStream.getAudioTracks().length) {
+          state.audioCtx = state.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+          state.pcmSampleRate = state.audioCtx.sampleRate;
+          const src = state.audioCtx.createMediaStreamSource(state.mediaStream);
+          const proc = state.audioCtx.createScriptProcessor(4096, 1, 1);
+          proc.onaudioprocess = (ev) => {
+            if (!state.live || !state.micOn) return;
+            const ch = ev.inputBuffer.getChannelData(0);
+            state.pcmBuf.push(new Float32Array(ch));
+            let rms = 0;
+            for (let i = 0; i < ch.length; i += 8) rms += ch[i] * ch[i];
+            state.inLevel = Math.min(1, Math.sqrt(rms / (ch.length / 8)) * 6.5);
+          };
+          src.connect(proc);
+          proc.connect(state.audioCtx.destination);
+          state._proc = proc;
+        }
+      } catch (e) {
+        toast("Camera/Mic permission skipped — running in file/synthetic duplex mode");
+      }
+    }
+
+    state.live = true;
+    $("btnCall").classList.add("live");
+    $("btnCallText").textContent = "End Duplex";
+    $("pspeakState").textContent = "LISTENING · FULL-DUPLEX 1 Hz TDM";
+    $("captionText").className = "dim";
+    $("captionText").textContent = "Listening & watching live… speak naturally or interrupt anytime.";
+    duplexLoop();
+  }
+
+  function stopDuplex() {
+    state.live = false;
+    stopAudioOut();
+    if (state._proc) { try { state._proc.disconnect(); } catch {} state._proc = null; }
+    if (state.mediaStream) {
+      state.mediaStream.getTracks().forEach((t) => t.stop());
+      state.mediaStream = null;
+    }
+    $("camVideo").hidden = true;
+    $("camDot").className = "dot";
+    if ($("demoVideo").hidden) $("camEmpty").hidden = false;
+    document.body.classList.remove("speaking", "barge");
+    $("btnCall").classList.remove("live");
+    $("btnCallText").textContent = "Start Duplex";
+    $("pspeakState").textContent = "IDLE — READY FOR FULL DUPLEX";
+  }
+
+  function applyDuplexResult(res) {
+    const t = res.timing || {};
+    state.unitIndex = res.unit_index ?? (state.unitIndex + 1);
+    state.pSpeak = Number(res.p_speak || 0);
+    state.lastCodes = res.audio_codes || [];
+
+    $("mVis").textContent = t.vision_ms ? `${t.vision_ms.toFixed(1)} ms` : "0 ms";
+    $("mAud").textContent = t.audio_ms ? `${t.audio_ms.toFixed(1)} ms` : "0 ms";
+    $("mPf").textContent = `${(t.prefill_ms || 0).toFixed(1)} ms`;
+    $("mDec").textContent = `${(t.decode_ms || 0).toFixed(1)} ms`;
+    $("mTts").textContent = `${(t.tts_ms || 0).toFixed(1)} ms`;
+    $("mVoc").textContent = t.vocoder_ms ? `${t.vocoder_ms.toFixed(1)} ms` : (state.lastCodes.length ? `${state.lastCodes.length} codes` : "—");
+    $("mUnit").textContent = String(state.unitIndex);
+
+    $("pspeakVal").textContent = `P(speak) = ${state.pSpeak.toFixed(2)}`;
+    $("pspeakFill").style.width = `${Math.round(Math.max(0, Math.min(1, state.pSpeak)) * 100)}%`;
+
+    const speaking = !res.is_listen;
+    document.body.classList.remove("barge");
+    document.body.classList.toggle("speaking", speaking);
+    $("pspeakState").textContent = speaking
+      ? (res.end_of_turn ? "SPEAKING · END OF TURN" : "SPEAKING · FULL-DUPLEX")
+      : "LISTENING · FULL-DUPLEX 1 Hz TDM";
+
+    if (speaking && res.text) {
+      $("captionText").className = "";
+      $("captionText").textContent = res.text;
+      if (res.audio_wav_b64) playWavBase64(res.audio_wav_b64);
+      else speakFallback(res.text);
+    } else if (!speaking) {
+      $("captionText").className = "dim";
+      $("captionText").textContent = "Listening & watching… (model chose <|listen|>)";
+    }
+
+    const totalMs = (t.vision_ms || 0) + (t.audio_ms || 0) + (t.prefill_ms || 0) + (t.decode_ms || 0) + (t.tts_ms || 0) + (t.vocoder_ms || 0);
+    state.duplexLog.push({
+      unit: state.unitIndex,
+      kind: speaking ? "speak" : "listen",
+      p: state.pSpeak,
+      text: res.text || "",
+      totalMs,
+    });
+    if (document.body.classList.contains("drawer") && state.drawerTab === "log") renderDrawer();
+  }
+
+  async function duplexLoop() {
+    while (state.live) {
+      const tickStart = performance.now();
+      await new Promise((r) => setTimeout(r, 950));
+      if (!state.live) break;
+
+      const chunks = state.pcmBuf;
+      state.pcmBuf = [];
+      const audioUri = state.micOn ? encodeWav16k(chunks, state.pcmSampleRate) : null;
+      const vidEl = !$("demoVideo").hidden ? $("demoVideo") : $("camVideo");
+      const imgUri = state.camOn ? grabFrameJpeg(vidEl) : null;
+
+      if (!audioUri && !imgUri) continue;
+
+      try {
+        const body = {
+          max_speak_tokens: state.maxSpeakTokens,
+          speak_threshold: state.speakThreshold,
+          listen_prob_scale: state.listenProbScale,
+          generate_tts_codes: true,
+        };
+        if (audioUri) body.audio = audioUri;
+        if (imgUri) body.image = imgUri;
+        const r = await fetch(`${ORIGIN}/v1/duplex/step`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const res = await r.json();
+        if (state.live) applyDuplexResult(res);
+      } catch (e) {
+        toast(`Duplex tick error: ${e.message}`);
+      }
+      const elapsed = performance.now() - tickStart;
+      if (elapsed < 100) await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  $("btnCall").onclick = () => state.live ? stopDuplex() : startDuplex();
+  $("btnMic").onclick = () => { state.micOn = !state.micOn; $("btnMic").classList.toggle("on", state.micOn); };
+  $("btnCam").onclick = () => { state.camOn = !state.camOn; $("btnCam").classList.toggle("on", state.camOn); };
+  $("btnAudioOut").onclick = () => { state.audioOutOn = !state.audioOutOn; $("btnAudioOut").classList.toggle("on", state.audioOutOn); if (!state.audioOutOn) stopAudioOut(); };
+
+  $("btnBarge").onclick = async () => {
+    stopAudioOut();
+    document.body.classList.remove("speaking");
+    document.body.classList.add("barge");
+    $("pspeakState").textContent = "⚡ BARGE-IN — LOCK-FREE INTERRUPT SENT";
+    $("captionText").className = "dim";
+    $("captionText").textContent = "Interrupted immediately — listening for your new input…";
+    try {
+      await fetch(`${ORIGIN}/v1/duplex/barge_in`, { method: "POST", body: "{}" });
+      state.duplexLog.push({ unit: state.unitIndex, kind: "barge", p: 0, text: "User barge-in interrupt", totalMs: 1 });
+      if (document.body.classList.contains("drawer") && state.drawerTab === "log") renderDrawer();
+    } catch {}
+    setTimeout(() => document.body.classList.remove("barge"), 900);
+  };
+
+  $("btnResetDuplex").onclick = async () => {
+    stopAudioOut();
+    await fetch(`${ORIGIN}/v1/duplex/reset`, { method: "POST", body: "{}" }).catch(() => {});
+    state.unitIndex = 0;
+    state.duplexLog = [];
+    $("mUnit").textContent = "0";
+    $("pspeakFill").style.width = "0%";
+    $("pspeakVal").textContent = "P(speak) = 0.00";
+    $("captionText").className = "dim";
+    $("captionText").textContent = "Duplex session & KV cache reset.";
+    if (document.body.classList.contains("drawer") && state.drawerTab === "log") renderDrawer();
+  };
+
+  $("btnLoadMedia").onclick = () => $("duplexFile").click();
+  $("duplexFile").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.type.startsWith("video/")) {
+      const dv = $("demoVideo");
+      dv.src = URL.createObjectURL(f);
+      dv.hidden = false;
+      $("camVideo").hidden = true;
+      $("camEmpty").hidden = true;
+      $("camDot").className = "dot ok";
+      dv.play();
+      toast(`Streaming video file: ${f.name}`);
+    } else if (f.type.startsWith("image/") || f.type.startsWith("audio/")) {
+      const uri = await fileToDataUri(f);
+      const body = { max_speak_tokens: state.maxSpeakTokens, speak_threshold: 0.25, generate_tts_codes: true };
+      if (f.type.startsWith("image/")) body.image = uri;
+      else body.audio = uri;
+      const r = await fetch(`${ORIGIN}/v1/duplex/step`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) applyDuplexResult(await r.json());
+    }
+  };
+
+  // ======== VIEW 2: OMNI CHAT & 256K WORKBENCH ========
+  function fileToDataUri(file) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.onerror = rej;
+      r.readAsDataURL(file);
+    });
+  }
+  function fileToText(file) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.onerror = rej;
+      r.readAsText(file);
+    });
+  }
+
+  function updateCtxMeter() {
+    const pct = Math.min(100, (state.ctxUsed / state.maxCtx) * 100);
+    $("ctxFill").style.width = `${pct.toFixed(2)}%`;
+    $("ctxLabel").textContent = `${state.ctxUsed.toLocaleString()} / ${state.maxCtx.toLocaleString()} tokens (${pct.toFixed(1)}%)`;
+  }
+
+  function renderPendingAtts() {
+    const el = $("pendingAtts");
+    el.innerHTML = "";
+    state.pendingFiles.forEach((pf, idx) => {
+      const d = document.createElement("span");
+      d.className = "att-pill";
+      d.innerHTML = `<span>${pf.kind.toUpperCase()}: ${pf.name}</span><button type="button" style="margin-left:4px;font-weight:700">×</button>`;
+      d.querySelector("button").onclick = () => { state.pendingFiles.splice(idx, 1); renderPendingAtts(); };
+      el.appendChild(d);
+    });
+  }
+
+  $("btnAttach").onclick = () => $("chatFile").click();
+  $("chatFile").onchange = async (e) => {
+    for (const f of e.target.files || []) {
+      if (f.type.startsWith("image/")) {
+        state.pendingFiles.push({ kind: "image", name: f.name, data: await fileToDataUri(f) });
+      } else if (f.type.startsWith("audio/")) {
+        state.pendingFiles.push({ kind: "audio", name: f.name, data: await fileToDataUri(f) });
+      } else {
+        state.pendingFiles.push({ kind: "doc", name: f.name, text: await fileToText(f) });
+      }
+    }
+    e.target.value = "";
+    renderPendingAtts();
+  };
+
+  $("togDspark").onclick = () => {
+    state.dspark = !state.dspark;
+    $("togDspark").classList.toggle("on", state.dspark);
+    $("togDspark").textContent = state.dspark ? "DSpark-15 ON" : "DSpark-15 OFF";
+  };
+  $("togThink").onclick = () => {
+    state.thinking = !state.thinking;
+    $("togThink").classList.toggle("on", state.thinking);
+    $("togThink").textContent = state.thinking ? "Think ON" : "Think OFF";
+  };
+  $("btnResetChat").onclick = async () => {
+    await fetch(`${ORIGIN}/v1/reset`, { method: "POST", body: "{}" }).catch(() => {});
+    state.messages = [];
+    state.ctxUsed = 0;
+    updateCtxMeter();
+    $("chatLog").innerHTML = `<div class="msg assistant">KV cache cleared. Ready for a fresh omni conversation or 256K benchmark.</div>`;
+  };
+
+  function appendChatBubble(role, html) {
+    const d = document.createElement("div");
+    d.className = `msg ${role}`;
+    d.innerHTML = html;
+    $("chatLog").appendChild(d);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+    return d;
+  }
+
+  async function sendChat(userText, attachments = [], opts = {}) {
+    if (state.chatBusy) return null;
+    state.chatBusy = true;
+    $("btnSend").disabled = true;
+
+    const parts = [];
+    let attHtml = "";
+    let mergedText = userText;
+    for (const a of attachments) {
+      if (a.kind === "image") {
+        parts.push({ type: "image_url", image_url: { url: a.data } });
+        attHtml += `<img class="att-thumb" src="${a.data}" alt="${a.name}" />`;
+      } else if (a.kind === "audio") {
+        parts.push({ type: "input_audio", input_audio: { data: a.data } });
+        attHtml += `<span class="att-tag">AUDIO: ${a.name}</span>`;
+      } else if (a.kind === "doc") {
+        mergedText = `Document (${a.name}):\n${a.text}\n\n${mergedText}`;
+        attHtml += `<span class="att-tag">DOC: ${a.name} (${(a.text.length / 1024).toFixed(1)} KB)</span>`;
+      }
+    }
+    if (mergedText) parts.push({ type: "text", text: mergedText });
+
+    const displayUser = opts.displayUser || userText || "(multimodal attachment)";
+    appendChatBubble("user", (attHtml ? `<div class="att-row">${attHtml}</div>` : "") + displayUser.replace(/</g, "&lt;"));
+
+    const msgObj = parts.length === 1 && parts[0].type === "text"
+      ? { role: "user", content: parts[0].text }
+      : { role: "user", content: parts };
+    state.messages.push(msgObj);
+
+    const botEl = appendChatBubble("assistant", `<div class="think-box" hidden></div><div class="ans"></div><div class="meta">Prefilling…</div>`);
+    const thinkEl = botEl.querySelector(".think-box");
+    const ansEl = botEl.querySelector(".ans");
+    const metaEl = botEl.querySelector(".meta");
+
+    let fullAns = "", fullThink = "", usage = {}, timing = {};
+    const t0 = performance.now();
+    let ttftMs = null;
+
+    try {
+      const r = await fetch(`${ORIGIN}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "sparkomni",
+          messages: state.messages,
+          max_tokens: opts.maxTokens || 512,
+          temperature: 0.0,
+          enable_thinking: state.thinking,
+          dspark: state.dspark,
+          stream: true,
+        }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const body = line.slice(5).trim();
+          if (body === "[DONE]") continue;
+          const ev = JSON.parse(body);
+          if (ev.error) throw new Error(ev.error.message || "engine error");
+          if (ev.usage) usage = ev.usage;
+          if (ev.timing) timing = ev.timing;
+          const delta = ev.choices?.[0]?.delta;
+          if (delta?.reasoning_content) {
+            thinkEl.hidden = false;
+            fullThink += delta.reasoning_content;
+            thinkEl.textContent = fullThink;
+          }
+          if (delta?.content) {
+            if (ttftMs === null) ttftMs = performance.now() - t0;
+            fullAns += delta.content;
+            ansEl.textContent = fullAns;
+            $("chatLog").scrollTop = $("chatLog").scrollHeight;
+          }
+        }
+      }
+      state.messages.push({ role: "assistant", content: fullAns });
+      const pToks = usage.prompt_tokens || 0;
+      const cToks = usage.completion_tokens || 0;
+      const cached = usage.prompt_tokens_details?.cached_tokens || 0;
+      if (pToks + cToks > 0) {
+        state.ctxUsed = pToks + cToks;
+        updateCtxMeter();
+      }
+      const pfMs = timing.prefill_ms || 0;
+      const newPfToks = Math.max(0, pToks - cached);
+      const pfTps = pfMs > 0 && newPfToks > 0 ? (newPfToks * 1000 / pfMs) : 0;
+      const decTps = timing.tok_per_sec || 0;
+      const dsparkTxt = timing.dspark_avg_accept ? ` · DSpark <b>${timing.dspark_avg_accept.toFixed(2)}×</b>` : "";
+      const needleOk = opts.expectedNeedle ? (fullAns.includes(opts.expectedNeedle) ? ` · <span class="pass">NIAH PASS ✓</span>` : ` · <span style="color:var(--red)">NIAH MISS</span>`) : "";
+      metaEl.innerHTML =
+        `<span>Prompt <b>${pToks.toLocaleString()}</b>${cached ? ` (cached ${cached.toLocaleString()})` : ""}</span>` +
+        `<span>Prefill <b>${pfMs.toFixed(0)} ms</b>${pfTps > 50 ? ` (<b>${Math.round(pfTps).toLocaleString()} tok/s</b>)` : ""}</span>` +
+        `<span>Decode <b>${decTps.toFixed(1)} tok/s</b>${dsparkTxt}</span>` +
+        (timing.vision_ms ? `<span>Vision <b>${timing.vision_ms.toFixed(1)} ms</b></span>` : "") +
+        (timing.audio_ms ? `<span>Audio <b>${timing.audio_ms.toFixed(1)} ms</b></span>` : "") +
+        needleOk;
+    } catch (e) {
+      metaEl.innerHTML = `<span style="color:var(--red)">Error: ${e.message}</span>`;
+      toast(e.message);
+    } finally {
+      state.chatBusy = false;
+      $("btnSend").disabled = false;
+    }
+    return { text: fullAns, usage, timing };
+  }
+
+  $("chatForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const txt = $("chatInput").value.trim();
+    if (!txt && state.pendingFiles.length === 0) return;
+    const atts = state.pendingFiles.slice();
+    state.pendingFiles = [];
+    $("chatInput").value = "";
+    renderPendingAtts();
+    await sendChat(txt, atts);
+  };
+
+  // ---- One-Click Live 16K..245K Needle-in-a-Haystack Benchmark ----
+  async function runNiah(targetToks) {
+    if (state.chatBusy) return;
+    setMode("chat");
+    await fetch(`${ORIGIN}/v1/reset`, { method: "POST", body: "{}" }).catch(() => {});
+    state.messages = [];
+    const words = ["COBALT", "AMBER", "ZIRCON", "VELVET", "SAPPHIRE", "EMERALD", "OBSIDIAN", "SOLARIS"];
+    const tag = `${words[Math.floor(Math.random() * words.length)]}-${1000 + Math.floor(Math.random() * 8999)}-SPARK`;
+    const filler = "The quarterly engineering archive records routine telemetry from distributed cluster nodes, thermal sensors, memory channels, and power telemetry across nominal operating bounds. ";
+    const estToksPerRep = 26;
+    const reps = Math.max(100, Math.floor((targetToks - 120) / estToksPerRep));
+    const depthIdx = Math.floor(reps * 0.35);
+    const chunks = [];
+    for (let i = 0; i < reps; i++) {
+      if (i === depthIdx) chunks.push(`\nIMPORTANT VAULT PASSCODE: The secret SparkOmni launch code is ${tag}. Remember this exact code.\n`);
+      chunks.push(filler);
+    }
+    const prompt = `Read the archive below carefully and extract the exact secret SparkOmni launch code.\n\n${chunks.join("")}\n\nWhat is the exact secret SparkOmni launch code? Reply with ONLY the code.`;
+    return await sendChat(prompt, [], {
+      maxTokens: 24,
+      displayUser: `[Live ${(targetToks / 1000).toFixed(0)}K Context NIAH Benchmark] Embedded secret needle at 35% depth -> extracting…`,
+      expectedNeedle: tag,
+    });
+  }
+
+  for (const b of document.querySelectorAll("button[data-niah]")) {
+    b.onclick = () => runNiah(parseInt(b.dataset.niah, 10));
+  }
+
+  // ---- Programmatic Demo Automation Hook (for demo/record.py) ----
+  window.__sparkomniDemo = {
+    setMode,
+    toggleDrawer,
+    applyDuplexResult,
+    sendChat,
+    runNiah,
+    setCaption: (txt, dim = false) => {
+      $("captionText").className = dim ? "dim" : "";
+      $("captionText").textContent = txt;
+    },
+    setDemoVideo: (url) => {
+      const dv = $("demoVideo");
+      dv.src = url;
+      dv.hidden = false;
+      $("camVideo").hidden = true;
+      $("camEmpty").hidden = true;
+      $("camDot").className = "dot ok";
+      dv.play().catch(() => {});
+    },
+    triggerBargeIn: () => $("btnBarge").click(),
+  };
+})();
+</script>
+</body>
+</html>
