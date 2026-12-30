@@ -2,40 +2,70 @@
 # SparkOmni Benchmark & Verification Receipts
 
 All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
-48 SMs, CUDA 13.0) using `minicpmo_bench` against `openbmb/MiniCPM-o-5_5`
-(`NVFP4` packed `.glit` + official `DSpark-15`).
+48 SMs, 273 GB/s theoretical / ~238 GB/s sustained DRAM, CUDA 13.0) using
+`minicpmo_bench` and `glitter serve-sparkomni` against `openbmb/MiniCPM-o-5_5`
+(`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
-## 2026-12-30 Checkpoint (`94b50e9`) — Flat 12K–13.6K Prefill Across 256K Context
+## 2026-12-30 Release — Flat 13K+ Prefill & Flat 110–122 tok/s Decode Across 262K Context
 
-### Prefill Throughput (`chunk=16384`, persistent incremental FP8 KV + bounding-box sparse FA2)
+### Full 1K → 262,144 (`256K`) Context Curve (`chunk=16384`)
 
-| Prompt Length | Latency | Throughput | Mode |
-|---:|---:|---:|---|
-| 1,024 *(cold)* | 124.4 ms *(118.7 ms @8K chunk)* | 8,233.8 tok/s *(8,623.8 @8K)* | Exact dense |
-| 4,096 | 335.2 ms | **12,219.5 tok/s** | Exact dense |
-| 8,192 | 624.3 ms | **13,121.5 tok/s** | Sparse-4K FP8 |
-| 16,384 | 1,204.6 ms | **13,601.3 tok/s** | Sparse-4K FP8 |
-| 32,768 | 2,436.9 ms | **13,446.7 tok/s** | Sparse-4K FP8 |
-| 65,536 | 4,905.9 ms | **13,358.6 tok/s** | Sparse-4K FP8 |
-| 131,072 | 9,898.6 ms | **13,241.4 tok/s** | Sparse-4K FP8 |
-| 262,080 (`256K`) | 20,278.3 ms | **12,924.1 tok/s** | Sparse-4K FP8 |
-| Warm Hit @262K (+16 tok) | 187.43 ms | — | Prefix checkpoint hit |
+Persistent incremental FP8 KV shadow + exact 64-token bounding-box (`K_mid/K_rad`)
+margin-normalized Top-K block-sparse SM121 FP8 Tensor Core FlashAttention-2
+(both prefill & CUDA-graphed decode), alongside exact dense FP8 toggle
+(`GLITTER_MINICPMO_DENSE_DECODE=1`) and BF16 KV baseline (`GLITTER_MINICPMO_BF16_ATTN=1`):
 
-### Needle-in-a-Haystack Long-Context Accuracy (`chunk=16384`, 6 / 6 PASSED)
+| Context Length | Prefill Latency | Prefill Throughput | K=1 Decode (Default Sparse-4K FP8) | K=1 Decode (Exact Dense FP8) | K=1 Decode (BF16 Baseline) |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 *(cold)* | 123.0 ms | 8,325 tok/s | **122.40 tok/s** *(8.17 ms/tok)* | 122.10 tok/s | 114.5 tok/s |
+| 4,096 | 334.2 ms | **12,255 tok/s** | **117.11 tok/s** *(8.54 ms/tok)* | 119.49 tok/s | 109.2 tok/s |
+| 8,192 | 624.4 ms | **13,121 tok/s** | **116.65 tok/s** *(8.57 ms/tok)* | 116.12 tok/s | 103.4 tok/s |
+| 16,384 | 1,209.7 ms | **13,544 tok/s** | **116.02 tok/s** *(8.62 ms/tok)* | 110.69 tok/s | 95.8 tok/s |
+| 32,768 | 2,431.2 ms | **13,478 tok/s** | **113.85 tok/s** *(8.78 ms/tok)* | 102.16 tok/s | 84.8 tok/s |
+| 65,536 | 4,884.2 ms | **13,418 tok/s** | **113.93 tok/s** *(8.78 ms/tok)* | 88.45 tok/s | 67.2 tok/s |
+| 131,072 | 9,888.9 ms | **13,255 tok/s** | **112.57 tok/s** *(8.88 ms/tok)* | 70.41 tok/s | 48.0 tok/s |
+| 262,080 (`256K`) | 20,130.8 ms | **13,019 tok/s** | **109.37 tok/s** *(9.14 ms/tok)* | **50.05 tok/s** | 31.5 tok/s |
+| Warm Hit @262K (+16 tok) | 188.8 ms | — | **110.68 tok/s** (**3.51× vs BF16**) | **52.43 tok/s** (**1.66× vs BF16**) | 31.5 tok/s |
+
+### Needle-in-a-Haystack Long-Context Accuracy (6 / 6 PASSED with Sparse Prefill + Sparse Decode)
 
 | Prompt Tokens | Depth | Prefill Speed | Expected / Got | Status |
 |---:|---:|---:|---|---|
-| 16,433 | 20% | 13,149.3 tok/s | `COBALT-4829-FALCON` | PASS |
-| 32,833 | 50% | 13,287.5 tok/s | `AMBER-9173-QUARTZ` | PASS |
-| 65,593 | 35% | 13,268.0 tok/s | `ZIRCON-6042-ORBIT` | PASS |
-| 131,114 | 15% | 13,199.4 tok/s | `VELVET-3581-PRISM` | PASS |
-| 245,049 | 10% | 13,085.2 tok/s | `SAPPHIRE-7714-NOVA` | PASS |
-| 245,049 | 50% | 13,039.9 tok/s | `EMERALD-2906-LYRA` | PASS |
+| 16,433 | 20% | 13,051.3 tok/s | `COBALT-4829-FALCON` | **PASS** |
+| 32,833 | 50% | 13,250.9 tok/s | `AMBER-9173-QUARTZ` | **PASS** |
+| 65,593 | 35% | 13,236.6 tok/s | `ZIRCON-6042-ORBIT` | **PASS** |
+| 131,114 | 15% | 13,178.5 tok/s | `VELVET-3581-PRISM` | **PASS** |
+| 245,049 | 10% | 13,115.5 tok/s | `SAPPHIRE-7714-NOVA` | **PASS** |
+| 245,049 | 50% | 13,022.1 tok/s | `EMERALD-2906-LYRA` | **PASS** |
 
-### Decode & Omnimodal Modules (Baseline Pre-Decode-Crush)
+### Short-Context Decode & DSpark-15 Speculative Decoding (`gen=128`, CUDA-Graphed)
 
-- **Serial K=1 CUDA-Graphed Decode:** `114.5 tok/s` @1K, `84.8 tok/s` @32K, `67.2 tok/s` @64K, `48.0 tok/s` @128K, `31.5 tok/s` @262K (100% lossless BF16 KV).
-- **DSpark-15 + Dual-SAM Copy Drafter:** Prose `147.3 tok/s`, Fib `146.4 tok/s`, Code `117.5 tok/s`, JSON `118.0 tok/s`.
-- **Whisper-Medium 24L Audio Encoder (1.0 s PCM, warm):** `7.23 ms -> 10 tokens`.
-- **MiniCPMV4_7 27L Vision + WindowMerger + Resampler (448×448, warm):** `46.91 ms -> 64 tokens`.
-- **MiniCPMTTS 20L Llama-768 CUDA-Graphed (25 codes = 1.0 s audio, warm):** `48.13 ms`.
+Optimizations shipped in Wave 5.1–5.2: dedicated `K=1` fused W4A16 MoE GEMV + shared expert
+(direct DSpark tap store, zero intermediate DRAM round-trip), single-launch 128-CTA fused
+router GEMV + softmax + top-8, high-MLP `K=1` coalesced W4A16 `gdn_o/attn_o`, Q2 group-64
+exact-refined LM head (`0.98 ms -> 0.71 ms`, `224 GB/s`), and concave MoE verify-width
+scheduler for DSpark-15 (`Hot-49K` FP8 LM head + L2 FP8 Markov + Dual-SAM Copy Drafter):
+
+| Mode / Workload | Throughput | Notes |
+|---|---:|---|
+| Serial `K=1` CUDA-Graphed (`L=35..1024`) | **120.1 – 122.4 tok/s** | ~85% of GB10 238 GB/s sustained memory roofline |
+| DSpark-15 Speculative — Prose | **137.6 – 140.9 tok/s** | `avg_accept=2.02`, `avg_k=3.40` |
+| DSpark-15 Speculative — Fibonacci / Python | **142.0 – 146.6 tok/s** | `avg_accept=2.42–2.51`, `avg_k=4.98–5.06` |
+| DSpark-15 Speculative — C++20 Ring Buffer | **129.8 – 133.5 tok/s** | `avg_accept=1.95–1.97`, `avg_k=3.68–3.89` |
+| DSpark-15 Speculative — Structured JSON | **120.1 – 128.6 tok/s** | `avg_accept=2.17–2.67`, `copy=4–5` |
+
+### Omnimodal & Full-Duplex 1 Hz TDM Latencies (Warm, Single GB10)
+
+| Module | Latency | Output |
+|---|---:|---|
+| Whisper-Medium 24L Audio Encoder (1.0 s 16 kHz PCM) | **6.84 ms** | 10 audio tokens |
+| MiniCPMV4_7 27L Vision + WindowMerger + Resampler (448×448) | **46.04 ms** | 64 visual tokens (8×8, 3D Canvas M-RoPE) |
+| MiniCPMTTS 20L Llama-768 Acoustic LM (CUDA-Graphed) | **47.83 ms** | 25 acoustic codes (1.0 s speech @ 25 Hz) |
+| Token2Wav Causal Vocoder (`sparkomni-token2wav`, 24 kHz PCM) | **173.1 ms** / 4.0 s speech | **23.1× real time** (`192,044 B` 24 kHz mono WAV) |
+| End-to-End 1.0 s Full-Duplex TDM Tick (Video + Audio + Speak + TTS) | **~190–265 ms** | < 0.27× real-time budget per 1,000 ms tick |
+| Lock-Free Barge-In (`/v1/duplex/barge_in`) | **< 1 ms** | Atomic interrupt + official `close_broken_unit()` |
+
+### Build & Test Parity
+
+- **GB10 SM121 (`nvcc` + C++20):** 0 warnings, `ALL MINICPMO TESTS PASSED`, `smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`), live HD vision (`highway.png`), live audio (`user_audio.wav`), live 8 s full-duplex video+audio+24 kHz voice (`omni_duplex1.mp4`).
+- **macOS Host-Only CPU Build:** 0 warnings, `ALL MINICPMO TESTS PASSED`, `ALL GLITTER TESTS PASSED`.

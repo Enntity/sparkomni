@@ -4,8 +4,7 @@ ARG BASE_IMAGE=sparkglm/drafter-training-base:20260923
 FROM ${BASE_IMAGE}
 
 RUN pip install --no-cache-dir \
-    "minicpmo-utils>=2.0.5" \
-    "step-audio2>=1.0.0" \
+    onnx \
     onnxruntime \
     scipy \
     soundfile \
@@ -14,9 +13,12 @@ RUN pip install --no-cache-dir \
     librosa \
     conformer \
     diffusers \
+    einops \
     inflect \
-    wetext || \
-    pip install --no-cache-dir --no-deps "minicpmo-utils>=2.0.5" onnxruntime scipy soundfile pyyaml
+    gdown \
+    ruamel.yaml \
+    "setuptools<81" && \
+    pip install --no-cache-dir --no-deps "minicpmo-utils>=2.0.5"
 
 WORKDIR /app
 COPY gateway/token2wav_service.py /app/token2wav_service.py

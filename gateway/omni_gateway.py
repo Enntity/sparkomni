@@ -107,10 +107,10 @@ def make_handler(backend_url: str, token2wav_url: Optional[str], web_dir: str, d
                     self.send_header("Connection", "close")
                     self.end_headers()
                     while True:
-                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(256)
-                        if not chunk:
+                        line = resp.readline()
+                        if not line:
                             break
-                        self.wfile.write(chunk)
+                        self.wfile.write(line)
                         self.wfile.flush()
                 else:
                     data = resp.read()

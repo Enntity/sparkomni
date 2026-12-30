@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 
@@ -95,8 +96,12 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 300.0) -> dict
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {e.code} from {url}: {body}") from e
 
 
 def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: str, out_json: Optional[str]) -> None:
@@ -106,7 +111,7 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
             [
                 "ffmpeg", "-y", "-loglevel", "error", "-i", video_path,
                 "-t", str(max_secs), "-vf", "fps=1,scale=448:448:force_original_aspect_ratio=decrease",
-                os.path.join(tmp, "frame_%03d.jpg"),
+                os.path.join(tmp, "frame_%03d.png"),
             ],
             check=True,
         )
@@ -123,7 +128,7 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
         post_json(f"{url}/v1/duplex/prepare", {"system_prompt": system_prompt, "force_listen_count": 1})
         results = []
         for idx in range(max_secs):
-            f_path = os.path.join(tmp, f"frame_{idx + 1:03d}.jpg")
+            f_path = os.path.join(tmp, f"frame_{idx + 1:03d}.png")
             a_path = os.path.join(tmp, f"aud_{idx:03d}.wav")
             if not os.path.exists(f_path) and not os.path.exists(a_path):
                 break

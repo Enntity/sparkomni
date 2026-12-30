@@ -3,7 +3,7 @@
   "note": "Glitter C++20/CUDA SM121 runtime + native libglitter_sparkle_minicpmo plugin checkpoint.",
   "repository": "https://github.com/Enntity/glitter-private.git",
   "branch": "feat/minicpmo-5-5-sparkle",
-  "commit": "679b8fbdbeb4a9508fead8d02a54b690681135e0",
+  "commit": "6d3fc38644bd2fa196c681f203105cc340756b8c",
   "target": {
     "hw": "gb10",
     "arch": "sm_121a",

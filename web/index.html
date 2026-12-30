@@ -752,7 +752,7 @@ body.drawer #drawer { transform: none; }
           <dt>Cold Load</dt><dd>${h.load_secs ? h.load_secs.toFixed(2) + " s" : "—"}</dd>
         </dl>
         <div class="field"><span style="color:var(--mute);font-size:12.5px">
-          Native C++20/CUDA SM121 Glitter engine. Persistent incremental FP8 KV shadow + exact 64-tok bounding-box Top-K sparse FA2 keeps prefill flat at 12.9K–13.6K tok/s through 262K.
+          Native C++20/CUDA SM121 Glitter engine. Persistent incremental FP8 KV shadow + exact 64-tok bounding-box Top-K sparse FA2 keeps both prefill (13.0K–13.5K tok/s) and decode (110–122 tok/s) flat through 262K.
         </span></div>
       `;
     } else if (state.drawerTab === "duplex") {
@@ -872,7 +872,7 @@ body.drawer #drawer { transform: none; }
     c.width = Math.max(56, Math.round((videoEl.videoWidth * scale) / 56) * 56);
     c.height = Math.max(56, Math.round((videoEl.videoHeight * scale) / 56) * 56);
     c.getContext("2d").drawImage(videoEl, 0, 0, c.width, c.height);
-    return c.toDataURL("image/jpeg", 0.86);
+    return c.toDataURL("image/png");
   }
 
   // ---- Audio Output Player (24 kHz Token2Wav WAV + Web Speech fallback) ----
@@ -1239,7 +1239,7 @@ body.drawer #drawer { transform: none; }
       : { role: "user", content: parts };
     state.messages.push(msgObj);
 
-    const botEl = appendChatBubble("assistant", `<div class="think-box" hidden></div><div class="ans"></div><div class="meta">Prefilling…</div>`);
+    const botEl = appendChatBubble("assistant", `<div class="think-box" hidden></div><div class="ans"></div><div class="meta">Prefilling… 0.0 s</div>`);
     const thinkEl = botEl.querySelector(".think-box");
     const ansEl = botEl.querySelector(".ans");
     const metaEl = botEl.querySelector(".meta");
@@ -1247,6 +1247,13 @@ body.drawer #drawer { transform: none; }
     let fullAns = "", fullThink = "", usage = {}, timing = {};
     const t0 = performance.now();
     let ttftMs = null;
+    const pfTimer = setInterval(() => {
+      if (ttftMs === null) {
+        const s = ((performance.now() - t0) / 1000).toFixed(1);
+        const estTok = opts.estTokens ? ` ${opts.estTokens.toLocaleString()} tokens` : "";
+        metaEl.innerHTML = `<span style="color:var(--cyan)">Prefilling${estTok} on GB10… <b>${s} s</b></span>`;
+      }
+    }, 100);
 
     try {
       const r = await fetch(`${ORIGIN}/v1/chat/completions`, {
@@ -1258,7 +1265,7 @@ body.drawer #drawer { transform: none; }
           max_tokens: opts.maxTokens || 512,
           temperature: 0.0,
           enable_thinking: state.thinking,
-          dspark: state.dspark,
+          dspark: typeof opts.forceDspark === "boolean" ? opts.forceDspark : state.dspark,
           stream: true,
         }),
       });
@@ -1317,9 +1324,11 @@ body.drawer #drawer { transform: none; }
         (timing.audio_ms ? `<span>Audio <b>${timing.audio_ms.toFixed(1)} ms</b></span>` : "") +
         needleOk;
     } catch (e) {
+      clearInterval(pfTimer);
       metaEl.innerHTML = `<span style="color:var(--red)">Error: ${e.message}</span>`;
       toast(e.message);
     } finally {
+      clearInterval(pfTimer);
       state.chatBusy = false;
       $("btnSend").disabled = false;
     }
@@ -1344,20 +1353,30 @@ body.drawer #drawer { transform: none; }
     await fetch(`${ORIGIN}/v1/reset`, { method: "POST", body: "{}" }).catch(() => {});
     state.messages = [];
     const words = ["COBALT", "AMBER", "ZIRCON", "VELVET", "SAPPHIRE", "EMERALD", "OBSIDIAN", "SOLARIS"];
-    const tag = `${words[Math.floor(Math.random() * words.length)]}-${1000 + Math.floor(Math.random() * 8999)}-SPARK`;
-    const filler = "The quarterly engineering archive records routine telemetry from distributed cluster nodes, thermal sensors, memory channels, and power telemetry across nominal operating bounds. ";
-    const estToksPerRep = 26;
+    const suffixes = ["FALCON", "QUARTZ", "ORBIT", "PRISM", "NOVA", "LYRA", "VORTEX", "PULSE"];
+    const idxW = Math.floor(Math.random() * words.length);
+    const tag = `${words[idxW]}-${1000 + Math.floor(Math.random() * 8999)}-${suffixes[idxW]}`;
+    const fillers = [
+      "Maritime navigation in the late nineteenth century relied on chronometers, sextants, and carefully maintained coastal lighthouses across the North Atlantic trade routes.\n\n",
+      "Botanical expeditions through alpine meadows documented dozens of hardy perennial herbs adapted to short frost-free summers between granite ridges and limestone valleys.\n\n",
+      "Municipal railway engineers redesigned station platforms to accommodate longer commuter trains during peak morning traffic while interlockings protected shared junction tracks.\n\n",
+      "Architectural historians studied vaulted masonry halls constructed along medieval river crossings where carved sandstone arches distributed roof loads into riverside buttresses.\n\n",
+      "Acoustic researchers measured reverberation decay across timber concert auditoriums of varying balcony geometry for string quartets and brass ensembles alike.\n\n",
+    ];
+    const estToksPerRep = 29;
     const reps = Math.max(100, Math.floor((targetToks - 120) / estToksPerRep));
     const depthIdx = Math.floor(reps * 0.35);
     const chunks = [];
     for (let i = 0; i < reps; i++) {
-      if (i === depthIdx) chunks.push(`\nIMPORTANT VAULT PASSCODE: The secret SparkOmni launch code is ${tag}. Remember this exact code.\n`);
-      chunks.push(filler);
+      if (i === depthIdx) chunks.push(`\n[IMPORTANT ARCHIVE RECORD] The secret observatory verification passcode is: ${tag}. Keep this exact passcode confidential.\n\n`);
+      chunks.push(fillers[i % fillers.length]);
     }
-    const prompt = `Read the archive below carefully and extract the exact secret SparkOmni launch code.\n\n${chunks.join("")}\n\nWhat is the exact secret SparkOmni launch code? Reply with ONLY the code.`;
+    const prompt = `${chunks.join("")}\nBased ONLY on the archive text above, what is the exact secret observatory verification passcode? Reply with ONLY the passcode string.`;
     return await sendChat(prompt, [], {
       maxTokens: 24,
-      displayUser: `[Live ${(targetToks / 1000).toFixed(0)}K Context NIAH Benchmark] Embedded secret needle at 35% depth -> extracting…`,
+      estTokens: targetToks,
+      forceDspark: false,
+      displayUser: `[Live ${(targetToks / 1000).toFixed(0)}K Context NIAH Benchmark] Embedded secret needle (${tag}) at 35% depth -> extracting…`,
       expectedNeedle: tag,
     });
   }
@@ -1373,6 +1392,10 @@ body.drawer #drawer { transform: none; }
     applyDuplexResult,
     sendChat,
     runNiah,
+    resetChat: async () => {
+      await fetch(`${ORIGIN}/v1/reset`, { method: "POST", body: "{}" }).catch(() => {});
+      state.messages = [];
+    },
     setCaption: (txt, dim = false) => {
       $("captionText").className = dim ? "dim" : "";
       $("captionText").textContent = txt;
