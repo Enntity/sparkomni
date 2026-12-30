@@ -299,6 +299,8 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
     ski_vid = MEDIA / "Skiing.mp4"
     u1_wav = MEDIA / "user_turn1.wav"
     u2_wav = MEDIA / "user_barge.wav"
+    u1_hq = MEDIA / "user_turn1_24k.wav" if (MEDIA / "user_turn1_24k.wav").exists() else u1_wav
+    u2_hq = MEDIA / "user_barge_24k.wav" if (MEDIA / "user_barge_24k.wav").exists() else u2_wav
 
     # Pad Turn 1 audio to 5s (2.9s speech + silence) and Turn 2 audio to 5s (2.3s speech + silence)
     p1_wav = tmp / "p1_mix.wav"
@@ -317,8 +319,8 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             out.append((data_uri(aw, "audio/wav"), data_uri(fp, "image/png")))
         return out
 
-    s1 = make_slices(p1_wav, 5, 0.4, "t1")
-    s2 = make_slices(p2_wav, 5, 4.2, "t2")
+    s1 = make_slices(p1_wav, 6, 0.4, "t1")
+    s2 = make_slices(p2_wav, 6, 4.2, "t2")
 
     http_post(f"{base_url}/v1/duplex/prepare", {
         "system_prompt": "You are SparkOmni, a sharp, concise English-speaking omni assistant watching live video and listening in real time. Always reply naturally in English.",
@@ -336,16 +338,16 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
 
         await page.evaluate('window.__sparkomniDemo.setDemoVideo("/demo-assets/Skiing.mp4")')
         await page.evaluate("document.getElementById('demoVideo').loop = true;")
-        await ov("FULL-DUPLEX OMNI", 'User: "Hey SparkOmni, what is happening in this video?"')
+        await ov("FULL-DUPLEX OMNI", 'Caller: "Hey SparkOmni, what\'s happening in this video?"')
         u1_ts = frames[-1] if frames else 0.0
         voice_events.append({"kind": "user1", "ts": u1_ts})
 
         spoken1 = ""
         ai1_started = False
-        ai_cursor = u1_ts + 2.95  # Start AI English reply cleanly right after user_turn1.wav (2.92s)
+        ai_cursor = u1_ts + 3.05  # Start AI English reply cleanly right after Kokoro user_turn1 (3.01s)
         barge_ts = 0.0
 
-        # Turn 1: 0..4s (user speaks ~2.9s -> AI answers live in 24 kHz English voice!)
+        # Turn 1: 0..4s (user speaks ~3.0s -> AI answers live in 24 kHz English voice!)
         for sec, (aud_u, img_u) in enumerate(s1):
             t_tick0 = asyncio.get_running_loop().time()
             res = await asyncio.to_thread(
@@ -356,8 +358,9 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             now_ts = frames[-1] if frames else 0.0
             res_ui = dict(res)
             wav_b64 = res_ui.pop("audio_wav_b64", None)
-            if not res.get("is_listen", True) and res.get("text"):
-                spoken1 += res["text"]
+            if not res.get("is_listen", True) and (res.get("text") or wav_b64):
+                if res.get("text"):
+                    spoken1 += res["text"]
                 res_ui["text"] = spoken1.strip()
                 if wav_b64:
                     wb = base64.b64decode(wav_b64)
@@ -374,9 +377,9 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             if dt < 0.88:
                 await asyncio.sleep(0.88 - dt)
 
-        # Let Turn 1 English sentence play cleanly (~2.2s), then fire real <1 ms barge-in!
+        # Let Turn 1 English sentence play cleanly (~2.6s), then fire real <1 ms mid-sentence barge-in!
         now_ts = frames[-1] if frames else 0.0
-        target_barge = max(now_ts + 0.40, min(ai_cursor + 0.10, u1_ts + 5.75))
+        target_barge = max(now_ts + 0.25, min(ai_cursor - 0.20, u1_ts + 5.75))
         if target_barge > now_ts:
             await asyncio.sleep(target_barge - now_ts)
 
@@ -387,7 +390,7 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
         await asyncio.sleep(0.18)  # Ensure server processes /v1/duplex/barge_in before Turn 2 step 0
         voice_events.append({"kind": "user2", "ts": barge_ts})
         ai2_started = False
-        ai_cursor = barge_ts + 2.38  # Play AI Turn 2 right after user_barge.wav (2.33s)
+        ai_cursor = barge_ts + 2.40  # Play AI Turn 2 right after Kokoro user_barge (2.35s)
 
         spoken2 = ""
         for sec, (aud_u, img_u) in enumerate(s2):
@@ -400,8 +403,9 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             now_ts = frames[-1] if frames else 0.0
             res_ui = dict(res)
             wav_b64 = res_ui.pop("audio_wav_b64", None)
-            if not res.get("is_listen", True) and res.get("text"):
-                spoken2 += res["text"]
+            if not res.get("is_listen", True) and (res.get("text") or wav_b64):
+                if res.get("text"):
+                    spoken2 += res["text"]
                 res_ui["text"] = spoken2.strip()
                 if wav_b64:
                     wb = base64.b64decode(wav_b64)
@@ -424,8 +428,8 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
 
         # Ensure Turn 2 English voice finishes completely before fading out!
         now_ts = frames[-1] if frames else 0.0
-        tail_wait = max(1.0, (ai_cursor - now_ts) + 0.65)
-        await asyncio.sleep(min(tail_wait, 3.0))
+        tail_wait = max(1.0, (ai_cursor - now_ts) + 0.70)
+        await asyncio.sleep(min(tail_wait, 4.5))
         return {"voice_events": voice_events, "barge_ts": barge_ts, "spoken1": spoken1.strip(), "spoken2": spoken2.strip()}
 
     frames, meta = await capture_page(base_url, fdir, drive, tail_ms=400)
@@ -450,8 +454,8 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
                 chunk[-800:] *= np.linspace(1.0, 0.0, 800, dtype=np.float32)[:, None]
             mix[i0:i1] += chunk * gain
 
-    u1_pcm = wav_to_stereo_48k(u1_wav, tmp, "u1")
-    u2_pcm = wav_to_stereo_48k(u2_wav, tmp, "u2")
+    u1_pcm = wav_to_stereo_48k(u1_hq, tmp, "u1")
+    u2_pcm = wav_to_stereo_48k(u2_hq, tmp, "u2")
     ai_idx = 0
     for ev in meta["voice_events"]:
         k = ev["kind"]

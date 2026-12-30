@@ -224,12 +224,13 @@ def make_handler(backend_url: str, token2wav_url: Optional[str], web_dir: str, d
                         return
                     resp = json.loads(raw.decode("utf-8"))
                     codes = resp.get("audio_codes") or []
+                    eot = bool(resp.get("end_of_turn", False))
                     vocoder_ms = 0.0
-                    if codes and token2wav_url:
+                    if (codes or eot) and token2wav_url:
                         try:
                             vc, wav_raw, vhdr = http_json(
                                 f"{token2wav_url}/synthesize",
-                                {"codes": codes, "finalize": bool(resp.get("end_of_turn", False))},
+                                {"codes": codes, "finalize": eot},
                                 timeout=30.0,
                             )
                             if vc == 200 and len(wav_raw) > 44:
@@ -243,7 +244,7 @@ def make_handler(backend_url: str, token2wav_url: Optional[str], web_dir: str, d
                     self._send_json(200, resp)
                     return
 
-                if path in ("/v1/duplex/reset", "/v1/duplex/prepare") and token2wav_url:
+                if path in ("/v1/duplex/reset", "/v1/duplex/prepare", "/v1/duplex/barge_in") and token2wav_url:
                     try:
                         http_json(f"{token2wav_url}/reset", {}, timeout=2.0)
                     except Exception:

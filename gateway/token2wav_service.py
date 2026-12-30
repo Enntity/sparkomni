@@ -65,6 +65,13 @@ def clone_state(obj: Any) -> Any:
     return obj
 
 
+T2W_SILENCE_TOKEN = 4218
+T2W_CHUNK_SIZE = 25
+T2W_SILENCE_PREFIX = 3
+T2W_FIRST_FLUSH_MIN = 10
+T2W_SHORT_TURN_PAD_TO = 8
+
+
 class Token2WavEngine:
     def __init__(self, model_dir: str, ref_wav: Optional[str], float16: bool = True, n_timesteps: int = 10):
         from stepaudio2 import Token2wav  # provided by minicpmo-utils / step-audio2
@@ -80,14 +87,23 @@ class Token2WavEngine:
         self.t2w = Token2wav(self.model_dir, float16=float16, n_timesteps=n_timesteps)
         self.flow_cache_base = None
         self.hift_cache_base = None
-        self.flow_cache = None
-        self.hift_cache = None
+        self.pre_lookahead = int(getattr(getattr(self.t2w, "flow", None), "pre_lookahead_len", 3))
+        self.token_buf: list[int] = []
+        self.turn_flushed = False
         self.load_secs = time.perf_counter() - t0
         self.total_calls = 0
         self.last_ms = 0.0
 
         if ref_wav and os.path.isfile(ref_wav):
             self.set_voice_path(ref_wav)
+
+    def _restore_turn_locked(self) -> None:
+        if self.flow_cache_base is not None:
+            self.t2w.stream_cache = clone_state(self.flow_cache_base)
+        if self.hift_cache_base is not None:
+            self.t2w.hift_cache_dict = clone_state(self.hift_cache_base)
+        self.token_buf = [T2W_SILENCE_TOKEN] * T2W_SILENCE_PREFIX
+        self.turn_flushed = False
 
     def set_voice_path(self, wav_path: str) -> None:
         with self.lock:
@@ -96,65 +112,78 @@ class Token2WavEngine:
                 fc, hc = self.t2w.set_stream_cache(self.ref_wav)
                 self.flow_cache_base = clone_state(fc)
                 self.hift_cache_base = clone_state(hc)
-                self.flow_cache = clone_state(fc)
-                self.hift_cache = clone_state(hc)
+                self._restore_turn_locked()
 
     def reset_turn(self) -> None:
         with self.lock:
-            if self.flow_cache_base is not None:
-                self.flow_cache = clone_state(self.flow_cache_base)
-            if self.hift_cache_base is not None:
-                self.hift_cache = clone_state(self.hift_cache_base)
+            self._restore_turn_locked()
 
     def synthesize(self, codes: list[int], finalize: bool = True, reset: bool = False) -> tuple[bytes, float]:
         # Filter valid Step-Audio2 speech codes [0..6560] (6561 is audio EOS)
         clean = [int(c) for c in codes if 0 <= int(c) < 6561]
-        if not clean:
-            return pcm_f32_to_wav_bytes(np.zeros(0, dtype=np.float32), self.sample_rate), 0.0
 
         with self.lock:
-            if reset and self.flow_cache_base is not None:
-                self.flow_cache = clone_state(self.flow_cache_base)
-                self.hift_cache = clone_state(self.hift_cache_base)
+            if reset:
+                self._restore_turn_locked()
+
+            if not clean and not (finalize and self.token_buf and (self.turn_flushed or len(self.token_buf) > T2W_SILENCE_PREFIX)):
+                if finalize:
+                    self._restore_turn_locked()
+                return pcm_f32_to_wav_bytes(np.zeros(0, dtype=np.float32), self.sample_rate), 0.0
 
             t0 = time.perf_counter()
-            audio_np: Optional[np.ndarray] = None
 
-            # Preferred streaming path when prompt stream cache is active
-            if hasattr(self.t2w, "stream_infer") and self.flow_cache is not None:
-                res = self.t2w.stream_infer(
-                    clean,
-                    flow_cache=self.flow_cache,
-                    hift_cache=self.hift_cache,
-                    finalize=finalize,
-                )
-                if isinstance(res, tuple):
-                    wav_out = res[0]
-                    if len(res) >= 3:
-                        self.flow_cache, self.hift_cache = res[1], res[2]
-                else:
-                    wav_out = res
-                if isinstance(wav_out, torch.Tensor):
-                    audio_np = wav_out.detach().float().cpu().numpy()
-                else:
-                    audio_np = np.asarray(wav_out, dtype=np.float32)
-            else:
-                # Standard one-shot Token2wav call: returns bytes (WAV) or float tensor/array
-                out = self.t2w(clean, self.ref_wav) if self.ref_wav else self.t2w(clean)
-                if isinstance(out, (bytes, bytearray)):
-                    ms = (time.perf_counter() - t0) * 1000.0
-                    self.total_calls += 1
-                    self.last_ms = ms
-                    return bytes(out), ms
-                if isinstance(out, torch.Tensor):
-                    audio_np = out.detach().float().cpu().numpy()
-                else:
-                    audio_np = np.asarray(out, dtype=np.float32)
+            # Official MiniCPM-o 5.5 streaming vocoder path (`t2w.stream(...)`) matching `utils.py:1914`!
+            if hasattr(self.t2w, "stream") and self.flow_cache_base is not None:
+                self.token_buf.extend(clean)
+                pcm_parts: list[bytes] = []
 
-            if finalize and self.flow_cache_base is not None:
-                self.flow_cache = clone_state(self.flow_cache_base)
-                self.hift_cache = clone_state(self.hift_cache_base)
+                def call_stream(toks: list[int], last_chunk: bool = False) -> bytes:
+                    out = self.t2w.stream(toks, prompt_wav=self.ref_wav, last_chunk=last_chunk, return_waveform=False)
+                    if isinstance(out, (bytes, bytearray)):
+                        return bytes(out)
+                    arr = out.detach().float().cpu().numpy() if isinstance(out, torch.Tensor) else np.asarray(out, dtype=np.float32)
+                    return (np.clip(arr.reshape(-1), -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
+                # First-flush low-latency policy on start of turn
+                if not self.turn_flushed and not finalize and len(self.token_buf) >= T2W_FIRST_FLUSH_MIN:
+                    n_proc = min(T2W_CHUNK_SIZE + self.pre_lookahead, len(self.token_buf))
+                    if n_proc > self.pre_lookahead:
+                        pcm_parts.append(call_stream(self.token_buf[:n_proc], last_chunk=False))
+                        step = min(T2W_CHUNK_SIZE, n_proc - self.pre_lookahead)
+                        self.token_buf = self.token_buf[step:]
+                        self.turn_flushed = True
+
+                while len(self.token_buf) >= T2W_CHUNK_SIZE + self.pre_lookahead:
+                    pcm_parts.append(call_stream(self.token_buf[: T2W_CHUNK_SIZE + self.pre_lookahead], last_chunk=False))
+                    self.token_buf = self.token_buf[T2W_CHUNK_SIZE:]
+                    self.turn_flushed = True
+
+                if finalize:
+                    if not self.turn_flushed and len(self.token_buf) < T2W_SHORT_TURN_PAD_TO:
+                        self.token_buf.extend([T2W_SILENCE_TOKEN] * (T2W_SHORT_TURN_PAD_TO - len(self.token_buf)))
+                    if self.token_buf:
+                        pcm_parts.append(call_stream(self.token_buf, last_chunk=True))
+                    self._restore_turn_locked()
+
+                all_pcm = b"".join(pcm_parts)
+                audio_np = np.frombuffer(all_pcm, dtype="<i2").astype(np.float32) / 32768.0 if all_pcm else np.zeros(0, dtype=np.float32)
+                wav_bytes = pcm_f32_to_wav_bytes(audio_np, self.sample_rate)
+                ms = (time.perf_counter() - t0) * 1000.0
+                self.total_calls += 1
+                self.last_ms = ms
+                return wav_bytes, ms
+
+            # Fallback one-shot Token2wav call
+            if not clean:
+                return pcm_f32_to_wav_bytes(np.zeros(0, dtype=np.float32), self.sample_rate), 0.0
+            out = self.t2w(clean, self.ref_wav) if self.ref_wav else self.t2w(clean)
+            if isinstance(out, (bytes, bytearray)):
+                ms = (time.perf_counter() - t0) * 1000.0
+                self.total_calls += 1
+                self.last_ms = ms
+                return bytes(out), ms
+            audio_np = out.detach().float().cpu().numpy() if isinstance(out, torch.Tensor) else np.asarray(out, dtype=np.float32)
             wav_bytes = pcm_f32_to_wav_bytes(audio_np, self.sample_rate)
             ms = (time.perf_counter() - t0) * 1000.0
             self.total_calls += 1
