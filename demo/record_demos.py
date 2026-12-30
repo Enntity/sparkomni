@@ -3,7 +3,7 @@
 """Record the 50-second, 100% English, high-pizazz SparkOmni launch cut & README GIFs
 LIVE against a running GB10 Glitter SM121 + 24 kHz English Token2Wav stack.
 
-    /Users/jmac/miniconda3/bin/python demo/record_demos.py --base http://127.0.0.1:18080
+    python3 demo/record_demos.py --base http://127.0.0.1:8080
 
 Zero static intro — starts at 0.0 s in pure live motion:
   0.0 - 12.5 s : Live English Full-Duplex (Skiing video + real 24 kHz English voice + mid-sentence barge-in)
@@ -28,6 +28,7 @@ import json
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import wave
@@ -295,35 +296,35 @@ async def capture_page(url: str, frames_dir: pathlib.Path, drive, channel: str |
 
 
 async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
-    """Act I (100% English): Live Skiing video + real 24 kHz English voice + mid-sentence barge-in!"""
-    ski_vid = MEDIA / "Skiing.mp4"
-    u1_wav = MEDIA / "user_turn1.wav"
-    u2_wav = MEDIA / "user_barge.wav"
-    u1_hq = MEDIA / "user_turn1_24k.wav" if (MEDIA / "user_turn1_24k.wav").exists() else u1_wav
-    u2_hq = MEDIA / "user_barge_24k.wav" if (MEDIA / "user_barge_24k.wav").exists() else u2_wav
+    """Act I (100% English): Live espresso video + Opus 5.6 test-caller voice + real 24 kHz English voice + mid-sentence barge-in!"""
+    esp_vid = MEDIA / "espresso_live.mp4"
+    u1_wav = MEDIA / "caller_t1_16k.wav"
+    u2_wav = MEDIA / "caller_cups_16k.wav"
+    u1_hq = MEDIA / "caller_t1.wav" if (MEDIA / "caller_t1.wav").exists() else u1_wav
+    u2_hq = MEDIA / "caller_cups.wav" if (MEDIA / "caller_cups.wav").exists() else u2_wav
 
-    # Pad Turn 1 audio to 5s (2.9s speech + silence) and Turn 2 audio to 5s (2.3s speech + silence)
+    # Pad Turn 1 audio and Turn 2 audio to 6s (speech + silence)
     p1_wav = tmp / "p1_mix.wav"
     p2_wav = tmp / "p2_mix.wav"
     subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(u1_wav), "-af", "apad=whole_dur=6", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(p1_wav)], check=True)
     subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(u2_wav), "-af", "apad=whole_dur=6", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(p2_wav)], check=True)
 
-    def make_slices(wav_src: pathlib.Path, count: int, vid_offset: float, pfx: str) -> list[tuple[str, str]]:
+    def make_slices(wav_src: pathlib.Path, times: list[float], pfx: str) -> list[tuple[str, str]]:
         out = []
-        for s in range(count):
+        for s, t_vid in enumerate(times):
             aw = tmp / f"{pfx}_a{s}.wav"
             fp = tmp / f"{pfx}_f{s}.png"
             subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", str(s), "-t", "1.0", "-i", str(wav_src), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(aw)], check=True)
-            t_vid = (vid_offset + s * 0.85) % 8.8
-            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", f"{t_vid:.2f}", "-i", str(ski_vid), "-frames:v", "1", "-vf", "scale=448:-2", str(fp)], check=True)
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", f"{t_vid:.2f}", "-i", str(esp_vid), "-frames:v", "1", "-vf", "scale=672:-2", str(fp)], check=True)
             out.append((data_uri(aw, "audio/wav"), data_uri(fp, "image/png")))
         return out
 
-    s1 = make_slices(p1_wav, 6, 0.4, "t1")
-    s2 = make_slices(p2_wav, 6, 4.2, "t2")
+    # Synchronized 1:1 with espresso_live.mp4: 0..5.8s coffee prep/pour -> 5.8..13.8s Rocket machine & red cups!
+    s1 = make_slices(p1_wav, [0.5, 1.6, 2.7, 3.8, 4.9], "t1")
+    s2 = make_slices(p2_wav, [6.2, 7.2, 8.3, 9.4, 10.6], "t2")
 
     http_post(f"{base_url}/v1/duplex/prepare", {
-        "system_prompt": "You are SparkOmni, a sharp, concise English-speaking omni assistant watching live video and listening in real time. Always reply naturally in English.",
+        "system_prompt": "You are SparkOmni, a sharp, concise English-speaking omni assistant watching live video and listening in real time. Always reply naturally and accurately in English.",
         "force_listen_count": 0,
     })
 
@@ -336,18 +337,18 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
         await page.evaluate("window.__sparkomniDemo.setMode('duplex')")
         ov = lambda b, t, barge=False: page.evaluate(f"window.__ov.set({json.dumps(b)}, {json.dumps(t)}, {json.dumps(barge)})")
 
-        await page.evaluate('window.__sparkomniDemo.setDemoVideo("/demo-assets/Skiing.mp4")')
-        await page.evaluate("document.getElementById('demoVideo').loop = true;")
-        await ov("FULL-DUPLEX OMNI", 'Caller: "Hey SparkOmni, what\'s happening in this video?"')
+        await page.evaluate('window.__sparkomniDemo.setDemoVideo("/demo-assets/espresso_live.mp4")')
+        await page.evaluate("document.getElementById('demoVideo').loop = false;")
+        await ov("FULL-DUPLEX OMNI", 'Caller: "Hey SparkOmni, what is going on in this video?"')
         u1_ts = frames[-1] if frames else 0.0
         voice_events.append({"kind": "user1", "ts": u1_ts})
 
         spoken1 = ""
         ai1_started = False
-        ai_cursor = u1_ts + 3.05  # Start AI English reply cleanly right after Kokoro user_turn1 (3.01s)
+        ai_cursor = u1_ts + 3.12  # Start AI English reply cleanly right after caller_t1 (3.08s)
         barge_ts = 0.0
 
-        # Turn 1: 0..4s (user speaks ~3.0s -> AI answers live in 24 kHz English voice!)
+        # Turn 1: 0..5.5s (user speaks ~3.1s -> AI answers live in 24 kHz English voice!)
         for sec, (aud_u, img_u) in enumerate(s1):
             t_tick0 = asyncio.get_running_loop().time()
             res = await asyncio.to_thread(
@@ -360,7 +361,12 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             wav_b64 = res_ui.pop("audio_wav_b64", None)
             if not res.get("is_listen", True) and (res.get("text") or wav_b64):
                 if res.get("text"):
-                    spoken1 += res["text"]
+                    piece = res["text"]
+                    # Avoid occasional chunk-boundary repeated word (e.g. "The" + " The cups...")
+                    if spoken1 and piece.lstrip().split(" ", 1)[0].lower() == spoken1.rstrip().split(" ")[-1].lower():
+                        parts_p = piece.lstrip().split(" ", 1)
+                        piece = (" " + parts_p[1]) if len(parts_p) > 1 else ""
+                    spoken1 += piece
                 res_ui["text"] = spoken1.strip()
                 if wav_b64:
                     wb = base64.b64decode(wav_b64)
@@ -374,23 +380,23 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             await page.evaluate(f"window.__sparkomniDemo.applyDuplexResult({json.dumps(res_ui)})")
 
             dt = asyncio.get_running_loop().time() - t_tick0
-            if dt < 0.88:
-                await asyncio.sleep(0.88 - dt)
+            if dt < 0.80:
+                await asyncio.sleep(0.80 - dt)
 
-        # Let Turn 1 English sentence play cleanly (~2.6s), then fire real <1 ms mid-sentence barge-in!
+        # Fire real <1 ms mid-sentence barge-in right as Turn 1 speaks cleanly (~5.8s)!
         now_ts = frames[-1] if frames else 0.0
-        target_barge = max(now_ts + 0.25, min(ai_cursor - 0.20, u1_ts + 5.75))
+        target_barge = max(now_ts + 0.15, min(ai_cursor - 0.15, u1_ts + 5.85))
         if target_barge > now_ts:
             await asyncio.sleep(target_barge - now_ts)
 
         # REAL LIVE BARGE-IN!
         barge_ts = frames[-1] if frames else 0.0
-        await ov("⚡ BARGE-IN < 1 ms", 'Interrupt: "Hold on — what color is their backpack?"', True)
+        await ov("⚡ BARGE-IN < 1 ms", 'Interrupt: "Hold on — what color are the cups on top of the machine?"', True)
         await page.evaluate("window.__sparkomniDemo.triggerBargeIn()")
         await asyncio.sleep(0.18)  # Ensure server processes /v1/duplex/barge_in before Turn 2 step 0
         voice_events.append({"kind": "user2", "ts": barge_ts})
         ai2_started = False
-        ai_cursor = barge_ts + 2.40  # Play AI Turn 2 right after Kokoro user_barge (2.35s)
+        ai_cursor = barge_ts + 2.72  # Play AI Turn 2 right after caller_cups (2.66s)
 
         spoken2 = ""
         for sec, (aud_u, img_u) in enumerate(s2):
@@ -405,7 +411,11 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
             wav_b64 = res_ui.pop("audio_wav_b64", None)
             if not res.get("is_listen", True) and (res.get("text") or wav_b64):
                 if res.get("text"):
-                    spoken2 += res["text"]
+                    piece = res["text"]
+                    if spoken2 and piece.lstrip().split(" ", 1)[0].lower() == spoken2.rstrip().split(" ")[-1].lower():
+                        parts_p = piece.lstrip().split(" ", 1)
+                        piece = (" " + parts_p[1]) if len(parts_p) > 1 else ""
+                    spoken2 += piece
                 res_ui["text"] = spoken2.strip()
                 if wav_b64:
                     wb = base64.b64decode(wav_b64)
@@ -423,13 +433,13 @@ async def record_duplex_en(base_url: str, tmp: pathlib.Path) -> dict[str, Any]:
                 await page.evaluate(f"window.__sparkomniDemo.applyDuplexResult({json.dumps(res_ui)})")
 
             dt = asyncio.get_running_loop().time() - t_tick0
-            if dt < 0.82:
-                await asyncio.sleep(0.82 - dt)
+            if dt < 0.72:
+                await asyncio.sleep(0.72 - dt)
 
-        # Ensure Turn 2 English voice finishes completely before fading out!
+        # Ensure Turn 2 English voice finishes cleanly with crisp pacing (no lingering tail!)
         now_ts = frames[-1] if frames else 0.0
-        tail_wait = max(1.0, (ai_cursor - now_ts) + 0.70)
-        await asyncio.sleep(min(tail_wait, 4.5))
+        tail_wait = max(0.65, (ai_cursor - now_ts) + 0.55)
+        await asyncio.sleep(min(tail_wait, 2.8))
         return {"voice_events": voice_events, "barge_ts": barge_ts, "spoken1": spoken1.strip(), "spoken2": spoken2.strip()}
 
     frames, meta = await capture_page(base_url, fdir, drive, tail_ms=400)
@@ -618,10 +628,28 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
         ],
         pack["quad"], 5.2, quad_mp4,
     )
-    outro_mp4 = tmp / "seg-outro.mp4"
-    make_still(pack["outro"], 4.4, outro_mp4)
+    # Build body (Acts I-IV + 2x2 Quad Climax), then render official Enntity Labs SparkOmni derez outro!
+    body_segs = [duplex["video"], blitz["video"], cinema["video"], warp["video"], quad_mp4]
+    body_concat = tmp / "concat_body.txt"
+    body_concat.write_text("\n".join(f"file '{p}'" for p in body_segs) + "\n")
+    body_mp4 = tmp / "body_v.mp4"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(body_concat), "-c:v", "copy", str(body_mp4)], check=True)
+    body_dur = probe(body_mp4)
 
-    segs = [duplex["video"], blitz["video"], cinema["video"], warp["video"], quad_mp4, outro_mp4]
+    outro_dir = tmp / "derez_outro"
+    outro_mp4 = tmp / "seg-outro.mp4"
+    outro_wav: pathlib.Path | None = None
+    outro_script = HERE / "outro.py"
+    try:
+        subprocess.run([sys.executable, str(outro_script), str(body_mp4), str(outro_dir)], check=True)
+        outro_mp4 = outro_dir / "outro.mp4"
+        outro_wav = outro_dir / "outro.wav"
+        shutil.copy2(outro_dir / "outro-sheet.jpg", OUT / "outro-sheet.jpg")
+    except Exception as exc:
+        print(f"[warn] Enntity derez outro unavailable ({exc}); falling back to static outro card")
+        make_still(pack["outro"], 4.4, outro_mp4)
+
+    segs = [*body_segs, outro_mp4]
     concat = tmp / "concat.txt"
     concat.write_text("\n".join(f"file '{p}'" for p in segs) + "\n")
     video_only = tmp / "wow_v.mp4"
@@ -645,14 +673,21 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
     else:
         bed = bed[:n].copy()
 
-    # Smoothly duck studio track to -15 dB under Act I live English conversation, then swell to full energy!
+    # Smoothly duck studio track under Act I live English conversation, swell for Acts II-V,
+    # then fade out cleanly into the Enntity Labs chip-tune derez outro!
     d_dur = probe(duplex["video"])
     d1 = min(n, int(round(d_dur * SR)))
+    b_end = min(n, int(round(body_dur * SR)))
     ramp = int(0.55 * SR)
     env = np.ones(n, dtype=np.float32) * 0.85
     env[:d1] = 0.16
     if d1 + ramp <= n:
         env[d1 : d1 + ramp] = np.linspace(0.16, 0.85, ramp, dtype=np.float32)
+    if outro_wav is not None and outro_wav.exists():
+        # Fade music bed out cleanly across the last 0.85s of the Quad into the derez chime
+        fo_m = min(b_end, int(0.85 * SR))
+        env[b_end - fo_m : b_end] *= np.linspace(1.0, 0.0, fo_m, dtype=np.float32)
+        env[b_end:] = 0.0
 
     mix = bed * env[:, None]
 
@@ -662,9 +697,19 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
     vlen = min(n, len(vpcm))
     mix[:vlen] += vpcm[:vlen] * 1.10
 
-    fi, fo = min(n, int(0.15 * SR)), min(n, int(1.10 * SR))
+    # Mix official Enntity Labs chip-tune derez SFX right at the start of the closing card!
+    if outro_wav is not None and outro_wav.exists():
+        with wave.open(str(outro_wav), "rb") as w:
+            opcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
+        o1 = min(n, b_end + len(opcm))
+        if o1 > b_end:
+            mix[b_end:o1] += opcm[: o1 - b_end] * 1.05
+    else:
+        fo = min(n, int(1.10 * SR))
+        mix[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
+
+    fi = min(n, int(0.15 * SR))
     mix[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
-    mix[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
 
     raw = tmp / "mix_raw.wav"
     with wave.open(str(raw), "wb") as w:
@@ -698,6 +743,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base", default="http://127.0.0.1:18080")
     ap.add_argument("--music", default=str(DEFAULT_MUSIC))
+    ap.add_argument("--reuse-acts234", action="store_true", help="Re-shoot Act I + derez outro and reuse existing Acts II-IV MP4s")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -722,9 +768,14 @@ def main() -> int:
         tmp = pathlib.Path(td)
         pack = asyncio.run(render_pack_pngs(tmp))
         duplex = asyncio.run(record_duplex_en(args.base, tmp))
-        blitz = asyncio.run(record_blitz_en(args.base, tmp))
-        cinema = asyncio.run(record_cinema_en(args.base, tmp))
-        warp = asyncio.run(record_warp_256k(args.base, tmp))
+        if args.reuse_acts234 and all((OUT / f).exists() for f in ("sparkomni-omni-blitz.mp4", "sparkomni-live-cinema.mp4", "sparkomni-256k-warp.mp4")):
+            blitz = {"video": OUT / "sparkomni-omni-blitz.mp4", "dur": probe(OUT / "sparkomni-omni-blitz.mp4")}
+            cinema = {"video": OUT / "sparkomni-live-cinema.mp4", "dur": probe(OUT / "sparkomni-live-cinema.mp4")}
+            warp = {"video": OUT / "sparkomni-256k-warp.mp4", "dur": probe(OUT / "sparkomni-256k-warp.mp4")}
+        else:
+            blitz = asyncio.run(record_blitz_en(args.base, tmp))
+            cinema = asyncio.run(record_cinema_en(args.base, tmp))
+            warp = asyncio.run(record_warp_256k(args.base, tmp))
         assemble_wow(duplex, blitz, cinema, warp, pack, pathlib.Path(args.music), tmp)
     return 0
 

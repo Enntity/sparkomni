@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Lightweight Token2Wav 24 kHz causal vocoder container for SparkOmni on GB10 (SM121).
-ARG BASE_IMAGE=sparkglm/drafter-training-base:20260923
+# Lightweight Token2Wav 24 kHz causal vocoder container for SparkOmni on DGX Spark (GB10 / SM121).
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.02-py3
 FROM ${BASE_IMAGE}
 
 RUN pip install --no-cache-dir \

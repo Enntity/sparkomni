@@ -3,7 +3,8 @@
 # SparkOmni launcher: native Glitter SM121 server + Studio Gateway (+ optional Token2Wav vocoder).
 #
 # Usage:
-#   ./start.sh                 start native glitter serve-sparkomni (:8018) + Studio UI (:8080)
+#   ./start.sh                 start native glitter serve-sparkomni (:8018) + Live Studio demo client (:8080)
+#   ./start.sh client          start ONLY the Live Studio demo client/gateway (:8080) against an existing engine
 #   ./start.sh stop            stop running SparkOmni processes
 #   ./start.sh status          check /health of Glitter backend & Studio gateway
 #   ./start.sh smoke           run end-to-end API/SSE/duplex verification
@@ -14,9 +15,10 @@ if [[ -f .env ]]; then set -a; . ./.env; set +a; fi
 
 GLITTER_BIN=${GLITTER_BIN:-$HOME/glitter-minicpmo/build/glitter}
 MODEL_PACK=${MODEL_PACK:-$HOME/models/minicpmo-5.5-nvfp4.sparkle}
-HOST=${HOST:-0.0.0.0}
+HOST=${HOST:-127.0.0.1}
 ENGINE_PORT=${ENGINE_PORT:-8018}
 STUDIO_PORT=${STUDIO_PORT:-8080}
+BACKEND_URL=${BACKEND_URL:-http://127.0.0.1:${ENGINE_PORT}}
 TOKEN2WAV_PORT=${TOKEN2WAV_PORT:-8019}
 TOKEN2WAV_URL=${TOKEN2WAV_URL:-}
 TOKEN2WAV_DOCKER=${TOKEN2WAV_DOCKER:-0}
@@ -55,22 +57,38 @@ case "$cmd" in
   cli)
     python3 clients/sparkomni_cli.py --url "http://127.0.0.1:${STUDIO_PORT}" "$@"
     ;;
+  client)
+    gw_args=(--backend "$BACKEND_URL" --host "$HOST" --port "$STUDIO_PORT" --web-dir "$PWD/web")
+    if [[ -n "$TOKEN2WAV_URL" ]]; then
+      gw_args+=(--token2wav "$TOKEN2WAV_URL")
+    fi
+    if [[ -n "${DEMO_DIR:-}" ]]; then
+      gw_args+=(--demo-assets "$DEMO_DIR")
+    fi
+    echo "[sparkomni] Live Studio demo client: http://${HOST}:${STUDIO_PORT} -> ${BACKEND_URL}"
+    exec python3 gateway/omni_gateway.py "${gw_args[@]}" "$@"
+    ;;
   start)
     if [[ ! -x "$GLITTER_BIN" ]]; then
       echo "[sparkomni] ERROR: GLITTER_BIN not executable: $GLITTER_BIN" >&2
+      echo "[sparkomni] Build Glitter from install/glitter-source.json or set GLITTER_BIN=/path/to/glitter." >&2
+      echo "[sparkomni] If the server is already running elsewhere, connect the demo client with:" >&2
+      echo "[sparkomni]   BACKEND_URL=http://<host>:8018 ./start.sh client" >&2
       exit 1
     fi
     if [[ "$TOKEN2WAV_DOCKER" == "1" ]] && command -v docker >/dev/null 2>&1; then
       docker rm -f "$TOKEN2WAV_CONTAINER" >/dev/null 2>&1 || true
       t2w_mounts=(-v "${MODEL_PACK}/token2wav:/token2wav:ro" -v "$PWD/gateway:/app:ro")
       t2w_args=(--model-dir /token2wav --host 127.0.0.1 --port "$TOKEN2WAV_PORT")
-      if [[ -n "${TOKEN2WAV_REF_WAV:-}" && -f "${TOKEN2WAV_REF_WAV}" ]]; then
-        t2w_mounts+=(-v "${TOKEN2WAV_REF_WAV}:/ref.wav:ro")
+      ref_wav="${TOKEN2WAV_REF_WAV:-}"
+      if [[ -z "$ref_wav" && -f "${MODEL_PACK}/ref_audio_en.wav" ]]; then
+        ref_wav="${MODEL_PACK}/ref_audio_en.wav"
+      fi
+      if [[ -n "$ref_wav" && -f "$ref_wav" ]]; then
+        t2w_mounts+=(-v "${ref_wav}:/ref.wav:ro")
         t2w_args+=(--ref-wav /ref.wav)
       fi
       docker run -d --name "$TOKEN2WAV_CONTAINER" --gpus all --network host \
-        --label io.enntity.owner="${ACCORD_OWNER:-sparkomni}" \
-        --label io.enntity.job="sparkomni-token2wav" \
         "${t2w_mounts[@]}" \
         "$TOKEN2WAV_IMAGE" \
         "${t2w_args[@]}" \
@@ -123,7 +141,7 @@ case "$cmd" in
     fi
     ;;
   *)
-    echo "Usage: ./start.sh [start|stop|status|smoke|cli]" >&2
+    echo "Usage: ./start.sh [start|client|stop|status|smoke|cli]" >&2
     exit 2
     ;;
 esac
