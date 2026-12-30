@@ -656,11 +656,13 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
     subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat), "-c:v", "copy", str(video_only)], check=True)
     total_dur = probe(video_only)
 
-    # Studio soundtrack from SparkScore (starting right on the energetic drop at 16.0 s!)
+    # Studio soundtrack from SparkScore (starting right on the energetic drop at 16.0 s!),
+    # normalized as its own stem first so reducing music by 25% everywhere isn't undone by global loudnorm.
     n = int(round(total_dur * SR))
     bed_wav = tmp / "music_bed.wav"
     subprocess.run(
         [FFMPEG, "-y", "-loglevel", "error", "-ss", "16.0", "-t", f"{total_dur:.3f}", "-i", str(music_path),
+         "-af", "loudnorm=I=-16:TP=-1.5:LRA=9",
          "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(bed_wav)],
         check=True,
     )
@@ -673,16 +675,16 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
     else:
         bed = bed[:n].copy()
 
-    # Smoothly duck studio track under Act I live English conversation, swell for Acts II-V,
-    # then fade out cleanly into the Enntity Labs chip-tune derez outro!
+    # Smoothly duck studio track under Act I live English conversation (-25% everywhere: 0.12 / 0.64),
+    # swell cleanly for Acts II-V, then fade out into the Enntity Labs chip-tune derez outro!
     d_dur = probe(duplex["video"])
     d1 = min(n, int(round(d_dur * SR)))
     b_end = min(n, int(round(body_dur * SR)))
     ramp = int(0.55 * SR)
-    env = np.ones(n, dtype=np.float32) * 0.85
-    env[:d1] = 0.16
+    env = np.ones(n, dtype=np.float32) * 0.64
+    env[:d1] = 0.12
     if d1 + ramp <= n:
-        env[d1 : d1 + ramp] = np.linspace(0.16, 0.85, ramp, dtype=np.float32)
+        env[d1 : d1 + ramp] = np.linspace(0.12, 0.64, ramp, dtype=np.float32)
     if outro_wav is not None and outro_wav.exists():
         # Fade music bed out cleanly across the last 0.85s of the Quad into the derez chime
         fo_m = min(b_end, int(0.85 * SR))
@@ -691,11 +693,18 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
 
     mix = bed * env[:, None]
 
-    # Mix live Act I English dialogue + real 24 kHz Token2Wav English voice right on top!
-    with wave.open(str(duplex["voice_wav"]), "rb") as w:
+    # Normalize live Act I English dialogue stem independently so speech stays crisp above the ducked bed!
+    voice_norm = tmp / "voice_norm.wav"
+    subprocess.run(
+        [FFMPEG, "-y", "-loglevel", "error", "-i", str(duplex["voice_wav"]),
+         "-af", "loudnorm=I=-15:TP=-1.5:LRA=9",
+         "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(voice_norm)],
+        check=True,
+    )
+    with wave.open(str(voice_norm), "rb") as w:
         vpcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
     vlen = min(n, len(vpcm))
-    mix[:vlen] += vpcm[:vlen] * 1.10
+    mix[:vlen] += vpcm[:vlen]
 
     # Mix official Enntity Labs chip-tune derez SFX right at the start of the closing card!
     if outro_wav is not None and outro_wav.exists():
@@ -703,7 +712,7 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
             opcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
         o1 = min(n, b_end + len(opcm))
         if o1 > b_end:
-            mix[b_end:o1] += opcm[: o1 - b_end] * 1.05
+            mix[b_end:o1] += opcm[: o1 - b_end] * 1.00
     else:
         fo = min(n, int(1.10 * SR))
         mix[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
@@ -717,7 +726,7 @@ def assemble_wow(duplex: dict[str, Any], blitz: dict[str, Any], cinema: dict[str
         w.writeframes((np.clip(mix, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
 
     master = tmp / "mix_master.wav"
-    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(raw), "-af", "loudnorm=I=-14:TP=-1.5:LRA=9", "-ar", str(SR), "-ac", "2", str(master)], check=True)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(raw), "-af", "alimiter=limit=0.92:level=0", "-ar", str(SR), "-ac", "2", str(master)], check=True)
 
     wow_1080 = OUT / "sparkomni-wow.mp4"
     subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(video_only), "-i", str(master), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(wow_1080)], check=True)
@@ -744,38 +753,51 @@ def main() -> int:
     ap.add_argument("--base", default="http://127.0.0.1:18080")
     ap.add_argument("--music", default=str(DEFAULT_MUSIC))
     ap.add_argument("--reuse-acts234", action="store_true", help="Re-shoot Act I + derez outro and reuse existing Acts II-IV MP4s")
+    ap.add_argument("--reassemble-only", action="store_true", help="Re-mix audio & re-assemble final cuts from existing demo/out clips (no GPU needed)")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
-    # Warm BOTH GB10 Glitter SM121 AND English Token2Wav 24 kHz vocoder before filming!
-    http_post(f"{args.base}/v1/chat/completions", {
-        "model": "sparkomni",
-        "messages": [{"role": "user", "content": "Say OK."}],
-        "max_tokens": 8, "temperature": 0.0,
-    })
-    try:
-        req = urllib.request.Request(
-            f"{args.base}/v1/audio/speak",
-            data=json.dumps({"audio_codes": [100] * 25, "reset": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30.0) as r:
-            r.read()
-    except Exception:
-        pass
+    if not args.reassemble_only:
+        # Warm BOTH GB10 Glitter SM121 AND English Token2Wav 24 kHz vocoder before filming!
+        http_post(f"{args.base}/v1/chat/completions", {
+            "model": "sparkomni",
+            "messages": [{"role": "user", "content": "Say OK."}],
+            "max_tokens": 8, "temperature": 0.0,
+        })
+        try:
+            req = urllib.request.Request(
+                f"{args.base}/v1/audio/speak",
+                data=json.dumps({"audio_codes": [100] * 25, "reset": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30.0) as r:
+                r.read()
+        except Exception:
+            pass
 
     with tempfile.TemporaryDirectory(prefix="sparkomni-launch-") as td:
         tmp = pathlib.Path(td)
         pack = asyncio.run(render_pack_pngs(tmp))
-        duplex = asyncio.run(record_duplex_en(args.base, tmp))
-        if args.reuse_acts234 and all((OUT / f).exists() for f in ("sparkomni-omni-blitz.mp4", "sparkomni-live-cinema.mp4", "sparkomni-256k-warp.mp4")):
+        if args.reassemble_only:
+            duplex = {
+                "video": OUT / "scene-duplex-video.mp4",
+                "voice_wav": OUT / "scene-duplex-voice.wav",
+                "final": OUT / "sparkomni-duplex.mp4",
+                "dur": probe(OUT / "scene-duplex-video.mp4"),
+            }
             blitz = {"video": OUT / "sparkomni-omni-blitz.mp4", "dur": probe(OUT / "sparkomni-omni-blitz.mp4")}
             cinema = {"video": OUT / "sparkomni-live-cinema.mp4", "dur": probe(OUT / "sparkomni-live-cinema.mp4")}
             warp = {"video": OUT / "sparkomni-256k-warp.mp4", "dur": probe(OUT / "sparkomni-256k-warp.mp4")}
         else:
-            blitz = asyncio.run(record_blitz_en(args.base, tmp))
-            cinema = asyncio.run(record_cinema_en(args.base, tmp))
-            warp = asyncio.run(record_warp_256k(args.base, tmp))
+            duplex = asyncio.run(record_duplex_en(args.base, tmp))
+            if args.reuse_acts234 and all((OUT / f).exists() for f in ("sparkomni-omni-blitz.mp4", "sparkomni-live-cinema.mp4", "sparkomni-256k-warp.mp4")):
+                blitz = {"video": OUT / "sparkomni-omni-blitz.mp4", "dur": probe(OUT / "sparkomni-omni-blitz.mp4")}
+                cinema = {"video": OUT / "sparkomni-live-cinema.mp4", "dur": probe(OUT / "sparkomni-live-cinema.mp4")}
+                warp = {"video": OUT / "sparkomni-256k-warp.mp4", "dur": probe(OUT / "sparkomni-256k-warp.mp4")}
+            else:
+                blitz = asyncio.run(record_blitz_en(args.base, tmp))
+                cinema = asyncio.run(record_cinema_en(args.base, tmp))
+                warp = asyncio.run(record_warp_256k(args.base, tmp))
         assemble_wow(duplex, blitz, cinema, warp, pack, pathlib.Path(args.music), tmp)
     return 0
 
