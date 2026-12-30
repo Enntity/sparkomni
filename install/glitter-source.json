@@ -1,0 +1,14 @@
+{
+  "schema": "sparkomni.glitter-engine-source/v1",
+  "note": "Glitter C++20/CUDA SM121 runtime + native libglitter_sparkle_minicpmo plugin checkpoint.",
+  "repository": "https://github.com/Enntity/glitter-private.git",
+  "branch": "feat/minicpmo-5-5-sparkle",
+  "commit": "94b50e9b40b42541fd15e15e06d83da80224fd9d",
+  "target": {
+    "hw": "gb10",
+    "arch": "sm_121a",
+    "model": "openbmb/MiniCPM-o-5_5",
+    "quant": "nvfp4"
+  },
+  "license": "Apache-2.0"
+}

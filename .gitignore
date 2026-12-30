@@ -1,0 +1,23 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+build/
+build-*/
+
+# Never commit weights, compiled GPU artifacts or credentials.
+*.safetensors
+*.gguf
+*.glit
+*.bin
+*.pt
+*.onnx
+*.so
+*.dylib
+*.key
+*.pem
+.claude/
+
+# Demo recording scratch outputs
+demo/out/
+.DS_Store

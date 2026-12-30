@@ -1,0 +1,13 @@
+SparkOmni
+Copyright 2026 Enntity
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+Upstream credits & acknowledgements:
+- MiniCPM-o 5.5 & MiniCPM-o-5_5-VL-only-DSpark (OpenBMB / ModelBest, Apache-2.0):
+  https://huggingface.co/openbmb/MiniCPM-o-5_5
+- Step-Audio2 / CosyVoice2 Token2Wav causal vocoder (Apache-2.0)
+- Glitter SM121 multi-model inference runtime (Enntity, Apache-2.0):
+  https://github.com/Enntity/glitter
+- SparkLive studio UI aesthetic and glassmorphic live room design (Enntity, Apache-2.0):
+  https://github.com/Enntity/sparklive
