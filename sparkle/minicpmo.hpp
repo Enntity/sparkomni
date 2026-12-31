@@ -332,6 +332,13 @@ class MiniCpmoEngine {
   [[nodiscard]] bool tts_loaded() const noexcept { return tts_.loaded(); }
   [[nodiscard]] bool fp8_lm_head() const noexcept { return cfg_.lm_head_is_fp8; }
   [[nodiscard]] bool cuda_graphs_enabled() const noexcept { return allow_cuda_graphs_; }
+  [[nodiscard]] const char* attention_mode() const noexcept {
+    if (use_bf16_attn_) return "bf16";
+    if (force_dense_prefill_ && force_dense_decode_) return "dense_fp8";
+    if (force_dense_prefill_) return "dense_prefill_exp_sparse_decode_fp8";
+    if (force_dense_decode_) return "exp_sparse_prefill_dense_decode_fp8";
+    return "experimental_sparse_fp8";
+  }
 
  private:
   struct LayerWeights {
@@ -455,8 +462,8 @@ class MiniCpmoEngine {
   bool allow_cuda_graphs_{true};
   bool gdn_h_bf16_{true};
   bool use_bf16_attn_{false};
-  bool force_dense_prefill_{false};
-  bool force_dense_decode_{false};
+  bool force_dense_prefill_{true};
+  bool force_dense_decode_{true};
   int num_banks_{1};
   std::size_t weight_bytes_{0};
   std::size_t kv_bytes_{0};

@@ -235,10 +235,22 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
   gdn_h_bf16_ = !(h32_env && std::strcmp(h32_env, "1") == 0);
   const char* bf16_attn_env = std::getenv("GLITTER_MINICPMO_BF16_ATTN");
   use_bf16_attn_ = (bf16_attn_env && std::strcmp(bf16_attn_env, "1") == 0);
-  const char* dense_pf_env = std::getenv("GLITTER_MINICPMO_DENSE_PREFILL");
-  force_dense_prefill_ = (dense_pf_env && std::strcmp(dense_pf_env, "1") == 0);
-  const char* dense_dec_env = std::getenv("GLITTER_MINICPMO_DENSE_DECODE");
-  force_dense_decode_ = (dense_dec_env && std::strcmp(dense_dec_env, "1") == 0);
+  auto env_eq = [](const char* name, const char* val) {
+    const char* e = std::getenv(name);
+    return (e && std::strcmp(e, val) == 0);
+  };
+  // Default: exact Dense FP8 full-context attention across both prefill and decode.
+  // Sparse-4K bounding-box acceleration is strictly opt-in experimental mode.
+  const bool exp_sparse_all = env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE", "1");
+  force_dense_prefill_ =
+      !(exp_sparse_all || env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_PREFILL", "1") ||
+        env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0"));
+  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1")) force_dense_prefill_ = true;
+
+  force_dense_decode_ =
+      !(exp_sparse_all || env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_DECODE", "1") ||
+        env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0"));
+  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1")) force_dense_decode_ = true;
 
   // Stream the ENTIRE 256B-aligned `.glit` payload slab into ONE contiguous WeightArena region!
   const std::size_t payload_sz = gf.payload_bytes();
@@ -568,12 +580,17 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
   }
 
   loaded_ = true;
+  const char* attn_mode = use_bf16_attn_
+                              ? "BF16"
+                              : ((force_dense_prefill_ && force_dense_decode_)
+                                     ? "Dense-FP8"
+                                     : "Experimental-Sparse-FP8");
   std::fprintf(stderr,
                "[glitter-minicpmo] Loaded in %.1f ms (weights %.2f GiB, KV %.2f GiB across %d "
-               "banks, scratch %.1f MiB, DSpark=%s, Audio=%s, Vision=%s, TTS=%s)\n",
+               "banks, scratch %.1f MiB, Attn=%s, DSpark=%s, Audio=%s, Vision=%s, TTS=%s)\n",
                elapsed_ms(t0), static_cast<double>(weight_bytes_) / (1024.0 * 1024.0 * 1024.0),
                static_cast<double>(kv_bytes_) / (1024.0 * 1024.0 * 1024.0), num_banks_,
-               static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),
+               static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0), attn_mode,
                dspark_.loaded() ? "ON" : "off", audio_.loaded() ? "ON" : "off",
                vision_.loaded() ? "ON" : "off", tts_.loaded() ? "ON" : "off");
   return true;
