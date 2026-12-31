@@ -9,6 +9,7 @@ import base64
 import json
 import mimetypes
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,21 @@ def encode_file_data_uri(path: str) -> str:
     return f"data:{ctype};base64,{b64}"
 
 
-def stream_chat(url: str, messages: list[dict[str, Any]], max_tokens: int, thinking: bool, dspark: bool) -> dict[str, Any]:
+def make_headers(api_key: str) -> dict[str, str]:
+    h = {"Content-Type": "application/json"}
+    if api_key:
+        h["Authorization"] = f"Bearer {api_key}"
+    return h
+
+
+def stream_chat(
+    url: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    thinking: bool,
+    dspark: bool,
+    api_key: str = "",
+) -> dict[str, Any]:
     payload = {
         "model": "sparkomni",
         "messages": messages,
@@ -40,7 +55,7 @@ def stream_chat(url: str, messages: list[dict[str, Any]], max_tokens: int, think
     req = urllib.request.Request(
         f"{url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=make_headers(api_key),
         method="POST",
     )
     t0 = time.perf_counter()
@@ -89,11 +104,11 @@ def stream_chat(url: str, messages: list[dict[str, Any]], max_tokens: int, think
     }
 
 
-def post_json(url: str, payload: dict[str, Any], timeout: float = 300.0) -> dict[str, Any]:
+def post_json(url: str, payload: dict[str, Any], timeout: float = 300.0, api_key: str = "") -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=make_headers(api_key),
         method="POST",
     )
     try:
@@ -104,13 +119,32 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 300.0) -> dict
         raise RuntimeError(f"HTTP {e.code} from {url}: {body}") from e
 
 
-def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: str, out_json: Optional[str]) -> None:
-    """Slice an MP4/MOV into 1.0 s (16 kHz mono WAV + 448x448 JPEG) TDM units and stream through /v1/duplex/step."""
+def write_pcm_wav(path: str, pcm_bytes: bytes, sr: int = 24000) -> None:
+    with open(path, "wb") as f:
+        f.write(b"RIFF")
+        f.write(struct.pack("<I", 36 + len(pcm_bytes)))
+        f.write(b"WAVEfmt ")
+        f.write(struct.pack("<IHHIIHH", 16, 1, 1, sr, sr * 2, 2, 16))
+        f.write(b"data")
+        f.write(struct.pack("<I", len(pcm_bytes)))
+        f.write(pcm_bytes)
+
+
+def run_duplex_video(
+    url: str,
+    video_path: str,
+    max_secs: int,
+    system_prompt: str,
+    out_json: Optional[str],
+    save_wav: Optional[str] = None,
+    api_key: str = "",
+) -> None:
+    """Slice an MP4/MOV into 1.0 s (16 kHz mono WAV + 672px frame) TDM units and stream through /v1/duplex/step."""
     with tempfile.TemporaryDirectory(prefix="sparkomni_duplex_") as tmp:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-loglevel", "error", "-i", video_path,
-                "-t", str(max_secs), "-vf", "fps=1,scale=448:448:force_original_aspect_ratio=decrease",
+                "-t", str(max_secs), "-vf", "fps=1,scale=672:672:force_original_aspect_ratio=decrease",
                 os.path.join(tmp, "frame_%03d.png"),
             ],
             check=True,
@@ -125,8 +159,13 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
             check=True,
         )
 
-        post_json(f"{url}/v1/duplex/prepare", {"system_prompt": system_prompt, "force_listen_count": 1})
+        post_json(
+            f"{url}/v1/duplex/prepare",
+            {"system_prompt": system_prompt, "force_listen_count": 1},
+            api_key=api_key,
+        )
         results = []
+        pcm_chunks: list[bytes] = []
         for idx in range(max_secs):
             f_path = os.path.join(tmp, f"frame_{idx + 1:03d}.png")
             a_path = os.path.join(tmp, f"aud_{idx:03d}.wav")
@@ -137,7 +176,11 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
                 req_body["image"] = encode_file_data_uri(f_path)
             if os.path.exists(a_path):
                 req_body["audio"] = encode_file_data_uri(a_path)
-            res = post_json(f"{url}/v1/duplex/step", req_body)
+            res = post_json(f"{url}/v1/duplex/step", req_body, api_key=api_key)
+            if save_wav and res.get("audio_wav_b64"):
+                wav_raw = base64.b64decode(res["audio_wav_b64"])
+                if len(wav_raw) > 44:
+                    pcm_chunks.append(wav_raw[44:])
             t = res.get("timing", {})
             mode = "LISTEN" if res.get("is_listen") else "SPEAK "
             print(
@@ -148,6 +191,10 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
                 f"{res.get('text', '')!r}"
             )
             results.append(res)
+        post_json(f"{url}/v1/duplex/reset", {}, api_key=api_key)
+        if save_wav and pcm_chunks:
+            write_pcm_wav(save_wav, b"".join(pcm_chunks), sr=24000)
+            print(f"[saved 24 kHz WAV -> {save_wav}]")
         if out_json:
             with open(out_json, "w") as f:
                 json.dump(results, f, indent=2)
@@ -156,18 +203,22 @@ def run_duplex_video(url: str, video_path: str, max_secs: int, system_prompt: st
 def main() -> int:
     ap = argparse.ArgumentParser(description="SparkOmni CLI Client")
     ap.add_argument("--url", default="http://127.0.0.1:8080", help="SparkOmni server or gateway URL")
+    ap.add_argument("--api-key", default=os.environ.get("SPARKOMNI_API_KEY", ""), help="Optional Bearer API key")
     ap.add_argument("--prompt", default="", help="Single-shot prompt")
     ap.add_argument("--image", default="", help="Attach an image file")
     ap.add_argument("--audio", default="", help="Attach an audio file (WAV)")
     ap.add_argument("--doc", default="", help="Attach a large text/code document (up to 256K tokens)")
     ap.add_argument("--duplex-video", default="", help="Run a video file through 1 Hz full-duplex TDM")
     ap.add_argument("--duplex-secs", type=int, default=10)
+    ap.add_argument("--save-wav", default="", help="Save synthesized 24 kHz duplex voice WAV to path")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--thinking", action="store_true")
     ap.add_argument("--no-dspark", action="store_true")
+    ap.add_argument("positional_prompt", nargs="*", help="Optional single-shot prompt")
     args = ap.parse_args()
     url = args.url.rstrip("/")
+    prompt = args.prompt or " ".join(args.positional_prompt).strip()
 
     if args.duplex_video:
         run_duplex_video(
@@ -176,21 +227,30 @@ def main() -> int:
             args.duplex_secs,
             "You are SparkOmni, a helpful, concise full-duplex omni assistant who sees and hears live.",
             args.out_json or None,
+            save_wav=args.save_wav or None,
+            api_key=args.api_key,
         )
         return 0
 
-    if args.prompt or args.image or args.audio or args.doc:
+    if prompt or args.image or args.audio or args.doc:
         parts: list[dict[str, Any]] = []
         if args.image:
             parts.append({"type": "image_url", "image_url": {"url": encode_file_data_uri(args.image)}})
         if args.audio:
             parts.append({"type": "input_audio", "input_audio": {"data": encode_file_data_uri(args.audio)}})
-        txt = args.prompt or "Describe what you see and hear."
+        txt = prompt or "Describe what you see and hear."
         if args.doc:
             with open(args.doc, "r", errors="replace") as f:
                 txt = f"Document:\n{f.read()}\n\nQuestion: {txt}"
         parts.append({"type": "text", "text": txt})
-        res = stream_chat(url, [{"role": "user", "content": parts}], args.max_tokens, args.thinking, not args.no_dspark)
+        res = stream_chat(
+            url,
+            [{"role": "user", "content": parts}],
+            args.max_tokens,
+            args.thinking,
+            not args.no_dspark,
+            api_key=args.api_key,
+        )
         t = res["timing"]
         u = res["usage"]
         print(
@@ -213,14 +273,21 @@ def main() -> int:
         if line in ("/quit", "/exit"):
             break
         if line == "/reset":
-            post_json(f"{url}/v1/reset", {})
+            post_json(f"{url}/v1/reset", {}, api_key=args.api_key)
             messages.clear()
             print("[cache reset]")
             continue
         messages.append({"role": "user", "content": line})
         sys.stdout.write("sparkomni> ")
         sys.stdout.flush()
-        res = stream_chat(url, messages, args.max_tokens, args.thinking, not args.no_dspark)
+        res = stream_chat(
+            url,
+            messages,
+            args.max_tokens,
+            args.thinking,
+            not args.no_dspark,
+            api_key=args.api_key,
+        )
         messages.append({"role": "assistant", "content": res["text"]})
         t = res["timing"]
         print(f"  [{t.get('prefill_ms', 0):.1f}ms prefill | {t.get('tok_per_sec', 0):.1f} tok/s]")

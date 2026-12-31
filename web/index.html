@@ -738,7 +738,8 @@ body.drawer #drawer { transform: none; }
       pane.innerHTML = `
         <dl class="kv">
           <dt>Model</dt><dd>${eng.model || h.model || "minicpm-o-5.5"}</dd>
-          <dt>Max Context</dt><dd>${(eng.max_ctx || 262144).toLocaleString()} tok</dd>
+          <dt>Concurrency</dt><dd>${h.max_concurrent || eng.kv_banks || 8} slots (batch=${h.active_batch_size || 0})</dd>
+          <dt>Max Context</dt><dd>${(eng.max_ctx || 262144).toLocaleString()} + ${(eng.kv_banks || 8) - 1}×${((eng.slot_max_ctx || 32768) / 1024).toFixed(0)}K</dd>
           <dt>Prefill Chunk</dt><dd>${(eng.prefill_chunk || 16384).toLocaleString()} tok</dd>
           <dt>Weights</dt><dd>${fmtGiB(eng.weight_bytes)}</dd>
           <dt>KV + FP8 Shadow</dt><dd>${fmtGiB(eng.kv_bytes)}</dd>

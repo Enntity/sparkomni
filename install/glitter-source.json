@@ -1,9 +1,10 @@
 {
   "schema": "sparkomni.glitter-engine-source/v1",
-  "note": "Glitter C++20/CUDA SM121 runtime + native libglitter_sparkle_minicpmo plugin checkpoint.",
+  "note": "Public Apache-2.0 Glitter core runtime & CMake SDK (Enntity/glitter v0.4.2). SparkOmni's model plugin (`sparkle/libglitter_sparkle_minicpmo.so` + `sparkomni-server`) builds out-of-tree against `find_package(Glitter REQUIRED)`.",
   "repository": "https://github.com/Enntity/glitter.git",
-  "branch": "feat/minicpmo-5-5-sparkle",
-  "commit": "8f25cab0a3a58b4f3846cfda5078786deb8204df",
+  "branch": "main",
+  "commit": "20130f11b643034ba276782b011e0fb5aa7759ac",
+  "tree": "d6d8c48379ca14f8e4131e4fb95f4a620f4fef15",
   "target": {
     "hw": "gb10",
     "arch": "sm_121a",

@@ -65,7 +65,26 @@ scheduler for DSpark-15 (`Hot-49K` FP8 LM head + L2 FP8 Markov + Dual-SAM Copy D
 | End-to-End 1.0 s Full-Duplex TDM Tick (Video + Audio + Speak + TTS) | **~190–265 ms** | < 0.27× real-time budget per 1,000 ms tick |
 | Lock-Free Barge-In (`/v1/duplex/barge_in`) | **< 1 ms** | Atomic interrupt + official `close_broken_unit()` |
 
+### Continuous-Batched Concurrency Receipts (`sparkomni-server`, 2026-12-30)
+
+True coalesced `M=B` NVFP4/MoE/GDN decode across independent KV banks (`8` default slots = `262K + 7×32K = 491K` KV tokens in `~39 GiB`, `16` configurable slots = `262K + 15×32K = 753K` KV tokens in `~47.5 GiB`):
+
+| Mode / Concurrency | Tokens | Wall Time | Aggregate Throughput | Per-User Speed | Notes |
+|---|---:|---:|---:|---:|---|
+| Native `B = 1` *(serial)* | 200 | 1.73 s | **115.7 tok/s** | 115.7 tok/s | Bank 1 (keeps 262K Bank 0 free) |
+| Native `B = 2` | 400 | 2.43 s | **164.6 tok/s** | 82.3 tok/s | Banks `[2, 3]` |
+| Native `B = 4` | 800 | 3.58 s | **223.2 tok/s** | 55.8 tok/s | Banks `[4, 5, 6, 7]` |
+| Native `B = 8` *(default max)* | 1,600 | 5.35 s | **299.2 tok/s** | 37.4 tok/s | `2.59×` vs serial (`932/948` char prefix parity vs `B=1`) |
+| Native `B = 16` *(`--max-concurrent 16`)* | 3,200 | 8.25 s | **388.0 tok/s** | 24.3 tok/s | `3.35×` vs serial, all 16 banks active |
+| Burst `B = 12` over 8 slots | 768 | 3.06 s | **251.3 tok/s** | 20.9 tok/s | 12/12 queued and completed cleanly |
+
+Hardening & isolation verified live on GB10:
+- **Gateway Bearer Auth:** unauthenticated `/v1/models` returns `401`; valid Bearer token forwards across `/v1/models`, `/v1/chat/completions` (SSE + JSON), `/v1/duplex/step`, `/v1/audio/speak`.
+- **Bank-0 Duplex Pin Guard:** while `/v1/duplex/prepare` is active on Bank 0, explicit `kv_bank: 0` chat returns `409 Conflict` while auto-routed chats cleanly execute on Banks `1..7`.
+- **Graceful Shutdown Under Load:** `SIGTERM` during an active 500-token SSE stream drains workers cleanly and exits with `rc=0`.
+
 ### Build & Test Parity
 
+- **Public Out-of-Tree Build (`Enntity/glitter v0.4.2`, commit `20130f11`):** `install/build.sh --native` compiles `libglitter_sparkle_minicpmo.so` + `sparkomni-server` with 0 warnings.
 - **GB10 SM121 (`nvcc` + C++20):** 0 warnings, `ALL MINICPMO TESTS PASSED`, `smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`), live HD vision (`highway.png`), live audio (`user_audio.wav`), live 8 s full-duplex video+audio+24 kHz voice (`omni_duplex1.mp4`).
-- **macOS Host-Only CPU Build:** 0 warnings, `ALL MINICPMO TESTS PASSED`, `ALL GLITTER TESTS PASSED`.
+- **macOS Host-Only CPU Build:** 0 warnings, `ALL MINICPMO TESTS PASSED`.

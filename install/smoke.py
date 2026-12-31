@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end SparkOmni server & gateway verification smoke test."""
+"""End-to-end SparkOmni server & gateway verification smoke test (including concurrency)."""
 
 from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import io
 import json
 import math
+import os
 import struct
-import sys
+import time
+import urllib.error
 import urllib.request
 
 
-def req_json(url: str, payload=None, timeout: float = 120.0):
+def req_json(url: str, payload=None, timeout: float = 120.0, api_key: str = ""):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8"))
 
 
 def make_test_wav_b64(secs: float = 1.0, freq: float = 440.0, sr: int = 16000) -> str:
@@ -40,16 +50,23 @@ def make_test_wav_b64(secs: float = 1.0, freq: float = 440.0, sr: int = 16000) -
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--api-key", default=os.environ.get("SPARKOMNI_API_KEY", ""))
     args = ap.parse_args()
     base = args.url.rstrip("/")
+    key = args.api_key
 
     # 1. Health + models
-    c, h = req_json(f"{base}/health")
+    c, h = req_json(f"{base}/health", api_key=key)
     assert c == 200 and h.get("ok"), f"health failed: {h}"
     eng = h.get("engine", {})
-    print(f"[PASS] /health: model={h.get('model')} max_ctx={eng.get('max_ctx')} dspark={eng.get('dspark_loaded')} audio={eng.get('audio_loaded')} vision={eng.get('vision_loaded')} tts={eng.get('tts_loaded')}")
+    print(
+        f"[PASS] /health: model={h.get('model')} max_ctx={eng.get('max_ctx')} "
+        f"max_concurrent={h.get('max_concurrent')} banks={eng.get('kv_banks')} "
+        f"dspark={eng.get('dspark_loaded')} audio={eng.get('audio_loaded')} "
+        f"vision={eng.get('vision_loaded')} tts={eng.get('tts_loaded')}"
+    )
 
-    c, m = req_json(f"{base}/v1/models")
+    c, m = req_json(f"{base}/v1/models", api_key=key)
     assert c == 200 and m.get("data"), f"models failed: {m}"
     print(f"[PASS] /v1/models: {[x['id'] for x in m['data']]}")
 
@@ -62,12 +79,19 @@ def main() -> int:
             "max_tokens": 16,
             "temperature": 0.0,
         },
+        api_key=key,
     )
     assert c == 200 and ch["choices"][0]["message"]["content"].strip(), f"chat failed: {ch}"
     t = ch.get("timing", {})
-    print(f"[PASS] /v1/chat/completions: {ch['choices'][0]['message']['content'].strip()!r} ({t.get('tok_per_sec', 0):.1f} tok/s)")
+    print(
+        f"[PASS] /v1/chat/completions: {ch['choices'][0]['message']['content'].strip()!r} "
+        f"(bank={t.get('kv_bank')}, {t.get('tok_per_sec', 0):.1f} tok/s)"
+    )
 
     # 3. Streaming SSE chat
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
         f"{base}/v1/chat/completions",
         data=json.dumps({
@@ -77,7 +101,7 @@ def main() -> int:
             "temperature": 0.0,
             "stream": True,
         }).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     chunks = 0
@@ -94,12 +118,66 @@ def main() -> int:
     assert chunks > 0, "SSE stream yielded 0 chunks"
     print(f"[PASS] /v1/chat/completions (SSE): {chunks} chunks -> {''.join(streamed).strip()!r}")
 
-    # 4. Full-duplex prepare + 1.0s audio step + instant barge-in
-    c, _ = req_json(f"{base}/v1/duplex/prepare", {"system_prompt": "You are SparkOmni.", "force_listen_count": 0})
+    # 4. Concurrent batched inference (B=4 simultaneous requests)
+    max_conc = int(h.get("max_concurrent") or 1)
+    if max_conc >= 2:
+        b_n = min(4, max_conc)
+        t0 = time.perf_counter()
+        def run_one(i: int):
+            return req_json(
+                f"{base}/v1/chat/completions",
+                {
+                    "model": "sparkomni",
+                    "messages": [{"role": "user", "content": f"Item {i}: Write 3 short sentences about number {i+10}."}],
+                    "max_tokens": 48,
+                    "temperature": 0.0,
+                    "dspark": False,
+                },
+                api_key=key,
+            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=b_n) as ex:
+            results = list(ex.map(run_one, range(b_n)))
+        dt = time.perf_counter() - t0
+        tot_tok = 0
+        banks = []
+        for idx, (rc, obj) in enumerate(results):
+            assert rc == 200, f"concurrent req {idx} failed: {rc} {obj}"
+            tot_tok += int(obj["usage"]["completion_tokens"])
+            banks.append(obj["timing"]["kv_bank"])
+        _, h2 = req_json(f"{base}/health", api_key=key)
+        assert int(h2.get("batched_decode_steps", 0)) > 0, f"expected batched decode steps > 0: {h2}"
+        print(
+            f"[PASS] Concurrency (B={b_n}): {tot_tok} tok in {dt:.2f}s "
+            f"({tot_tok / dt:.1f} tok/s agg), banks={sorted(banks)}, "
+            f"batched_steps={h2.get('batched_decode_steps')}"
+        )
+
+    # 5. Full-duplex prepare + Bank-0 pin guard + 1.0s audio step + instant barge-in
+    c, _ = req_json(
+        f"{base}/v1/duplex/prepare",
+        {"system_prompt": "You are SparkOmni.", "force_listen_count": 0},
+        api_key=key,
+    )
     assert c == 200
+    if max_conc >= 2:
+        c_guard, _ = req_json(
+            f"{base}/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 4, "kv_bank": 0},
+            api_key=key,
+        )
+        assert c_guard == 409, f"expected 409 on duplex-pinned bank 0, got {c_guard}"
+        c_auto, auto_r = req_json(
+            f"{base}/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "Say ok."}], "max_tokens": 4},
+            api_key=key,
+        )
+        assert c_auto == 200 and auto_r["timing"]["kv_bank"] >= 1, f"auto-route during duplex failed: {auto_r}"
+        print(f"[PASS] Duplex Bank-0 pin guard: kv_bank=0 -> 409, auto-chat -> bank {auto_r['timing']['kv_bank']}")
+
     c, ds = req_json(
         f"{base}/v1/duplex/step",
         {"audio": make_test_wav_b64(1.0), "max_speak_tokens": 12, "generate_tts_codes": True},
+        api_key=key,
     )
     assert c == 200 and "unit_index" in ds, f"duplex_step failed: {ds}"
     dt = ds.get("timing", {})
@@ -109,11 +187,13 @@ def main() -> int:
         f"dec={dt.get('decode_ms', 0):.1f}ms tts={dt.get('tts_ms', 0):.1f}ms codes={len(ds.get('audio_codes', []))}"
     )
 
-    c, bi = req_json(f"{base}/v1/duplex/barge_in", {})
+    c, bi = req_json(f"{base}/v1/duplex/barge_in", {}, api_key=key)
     assert c == 200 and bi.get("barge_in") is True
     print("[PASS] /v1/duplex/barge_in: lock-free interrupt verified")
 
-    c, _ = req_json(f"{base}/v1/reset", {})
+    c, _ = req_json(f"{base}/v1/duplex/reset", {}, api_key=key)
+    assert c == 200
+    c, _ = req_json(f"{base}/v1/reset", {}, api_key=key)
     assert c == 200
     print("ALL SPARKOMNI SMOKE TESTS PASSED")
     return 0

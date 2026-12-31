@@ -1,0 +1,23 @@
+{
+  "schema": "sparkomni.checkpoints/v1",
+  "default": "minicpmo-5.5-nvfp4",
+  "checkpoints": {
+    "minicpmo-5.5-nvfp4": {
+      "source": "openbmb/MiniCPM-o-5_5",
+      "source_dspark": "openbmb/MiniCPM-o-5_5-VL-only-DSpark",
+      "source_license": "Apache-2.0",
+      "built_with": "sparkle/pack_minicpmo.py",
+      "published": {
+        "repo": "Enntity/MiniCPM-o-5_5-NVFP4-Sparkle",
+        "revision": "aaa9fb2fa0b3a358a5aed56e7f316b5cfc2c17d1",
+        "sha256_manifest": "install/minicpmo-5.5-nvfp4.sha256",
+        "note": "Pre-packed 256B-aligned NVFP4 Glitter .glit bundle (~21.5 GiB) + DSpark-15 + 24 kHz CosyVoice2 Token2Wav + English reference voice. Downloaded and verified by install/fetch.sh."
+      },
+      "serve": {
+        "engine": "install/glitter-source.json",
+        "glitter_target": "gb10 / sm_121a / minicpmo / nvfp4",
+        "default_flags": "--max-ctx 262144 --slot-ctx 32768 --max-concurrent 8 --chunk 16384"
+      }
+    }
+  }
+}
