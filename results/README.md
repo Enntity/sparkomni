@@ -6,6 +6,51 @@ All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
 `minicpmo_bench` and `sparkomni-server` against `openbmb/MiniCPM-o-5_5`
 (`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
+## 2026-12-31 (`v0.4.1`) — Exact Dense FP8 Default, Fixed DSpark-15 (`216–352 tok/s`), and Full OpenAI/Benchmark API Compliance
+
+Measured on standalone out-of-tree `sparkomni-server v0.4.1` built via `install/build.sh --native` against pinned public `Enntity/glitter` with 0 compiler warnings (`Loaded in 4964.8 ms, weights 21.47 GiB, KV 15.05 GiB across 8 banks, scratch 2339.1 MiB, Attn=Dense-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON`).
+
+### Key Changes Verified in `v0.4.1`
+
+1. **DSpark-15 Markov head alignment (`+1.7×` to `+6.6×` real-world decode):**
+   Fixed an off-by-one row index in `dspark_markov_conf_step` (`r = 0..14` writing `draft[1..15]` for a 16-row verify block instead of skipping `r = 0`). Previously every draft was shifted +1 token forward, causing structured JSON acceptance to collapse (`avg_accept=1.05`, `53.3 tok/s`) and limiting code/prose to `121–131 tok/s`. With alignment restored, DSpark-15 reaches `avg_accept=7.8–10.0` (up to `15/15` full blocks) on structured JSON and `2.6–3.2` on code/prose with exact greedy equivalence.
+2. **Default attention changed to 100% Exact Dense FP8 (`dense_fp8`):**
+   Two-hop long-context retrieval jumped from `2/24` (`8%`) in `v0.4.0` to `18/24` (`75%`) — including `6/6` at `16K`, `6/6` at `32K`, and `5/6` at `64K` (`17/18 = 94.4%` through `76K` prompt tokens). Unused `SMQ2-8` index buffers are no longer allocated in Dense mode, saving `1.26 GiB` KV memory and removing 10 kernel launches per decode step. `SMQ2-8` remains opt-in via `GLITTER_MINICPMO_SMQ2_ATTN=1`.
+3. **Complete OpenAI & benchmark serving surface:**
+   - `POST /tokenize` (and `/v1/tokenize`) returning `tokens`, `count`, `max_model_len`.
+   - `/v1/completions` returning `object: "text_completion"` and `choices[0].text` (JSON and SSE), accepting string prompts, integer token-ID arrays, and bounded `repeat_token`+`count` with pre-allocation bounds checking (`400` on OOB tokens or `count > max_ctx`).
+   - Exact target-model prompt logprobs (`echo: true` + `logprobs` and `prompt_logprobs: 0..20`, `0.000000` max drift) and generated chat output `logprobs` + `top_logprobs` + raw `bytes` (RFC 3629 UTF-8 sanitized display tokens).
+   - Request controls: `ignore_eos`, `reasoning_effort` (`none`/`minimal`/`off`/`low`/`medium`/`high`/`xhigh`/`default`), fixed-bank `cache_salt` isolation, `response_format` (`json_object`/`json_schema` forwarded into system prompt), and explicit `400` rejection of unsupported parameters (`n!=1`, `best_of!=1`, `use_beam_search`, `suffix`, `guided_*`).
+   - Strict model alias validation (`404` on unknown model for streaming and non-streaming).
+   - Collision-free per-request completion IDs (`chatcmpl-...`, `cmpl-...`) consistent across SSE chunks and namespaced tool-call IDs (`call_<req>_<idx>`).
+   - Plain-BPE split `<tool_call>` / `</tool_call>` and `</think>` detection in `MiniCpmoSseStreamer`, `\uXXXX` + UTF-16 surrogate pair unescaping on assistant tool replay, schema-aware strict JSON XML tool argument parsing, and configurable repeated-tool-call loop guard (`GLITTER_MINICPMO_TOOL_LOOP_LIMIT`, default `3`).
+
+### RigMark Protocol 5 `decode5` (`effort=low`, 5 Runs per Lane, 15/15 Gates)
+
+| Lane | `v0.4.0` Median | **`v0.4.1` Median** | Median Time-to-Last | Output Tokens (5 runs) | Gates |
+|---|---:|---:|---:|---|---:|
+| `code` | `131.0 tok/s` | **`227.4 tok/s`** | `7.31 s` | `[1883, 1932, 1591, 1436, 2001]` | **5 / 5** |
+| `prose` | `121.3 tok/s` | **`216.3 tok/s`** | `10.16 s` | `[2068, 2178, 2141, 2319, 2204]` | **5 / 5** |
+| `structured` | `53.3 tok/s` | **`351.7 tok/s`** | `4.84 s` | `[1800, 1261, 1824, 1679, 1350]` | **5 / 5** |
+
+### Exact-Depth Dense FP8 Prefill & Warm Replay (`/v1/completions`, Token-ID Arrays, `cache_salt`)
+
+| Depth (tokens) | Cold Cached | Cold Engine Prefill | Cold End-to-End | Cold Wall | Warm Cached | Warm Replay Wall |
+|---:|---:|---:|---:|---:|---:|---:|
+| `8,192` | `0` | **`18,540 tok/s`** | `18,417 tok/s` | `0.445 s` | `8,191` | **`13.0 ms`** |
+| `32,768` | `0` | **`16,691 tok/s`** | `16,642 tok/s` | `1.969 s` | `32,767` | **`18.3 ms`** |
+| `65,536` | `0` | **`12,841 tok/s`** | `12,813 tok/s` | `5.115 s` | `65,535` | **`24.7 ms`** |
+| `131,072` | `0` | **`8,477 tok/s`** | `8,465 tok/s` | `15.484 s` | `131,071` | **`36.4 ms`** |
+| `262,080` | `0` | **`5,153 tok/s`** | `5,148 tok/s` | `50.911 s` | `262,079` | **`68.0 ms`** |
+
+### Two-Hop Needles, Teacher-Forced Fidelity, Compliance & Concurrency (`v0.4.1`)
+
+- **Two-Hop Needles (`effort=low`, 24 cases):** **`18 / 24` (`75.0%`)** in `204.6 s` (`16K`: `6/6`, median `19,101` tok; `32K`: `6/6`, median `38,141` tok; `64K`: `5/6`, median `76,221` tok; `128K`: `1/6`, median `144,561` tok).
+- **Fidelity (`echo` mode, `skip_tokens=32`):** **`0` non-finite** across `55,671` scored tokens (`16.74 s`). `short` (46 chunks, `24,205` tok): `mean_nll=1.710075`, `ppl=5.5294`. `long_32k` (`31,498` prompt / `31,466` scored tok): `mean_nll=0.850456`, `ppl=2.3407`. Overall: `mean_nll=1.224207`, `ppl=3.4015`.
+- **Compliance (`effort=low`, `262144` ctx):** **`10 / 11`** (`text`, `chat`, `tools`, `streaming_tools`, `reasoning`, `thinking_toggle`, `structured`, `context`, `completions`, `cached_tokens` PASS; `vision` names the correct color inside a two-sentence explanation under `thinking=true` and passes exact single-word checks with `thinking=false`).
+- **Steady-State `B = 8` Concurrency (`1,600` tokens across 8 default slots, `ignore_eos=true`):** **`374.2 tok/s` aggregate** (`47.2 tok/s` median stream, `4.28 s` wall).
+- **Smoke & API Controls:** `minicpmo_tests` (`ALL MINICPMO TESTS PASSED` on macOS & GB10 CUDA), `install/smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`, `B=4` `215.1 tok/s`, Bank-0 duplex pin `409`, duplex step & lock-free barge-in).
+
 ## 2026-12-31 (`v0.4.0`) — 20K Prefill & Roofline SM121 Decode Across 262K
 
 SparkOmni `v0.4.0` pushes GB10 SM121 close to hardware memory and tensor-core roofline across

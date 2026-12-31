@@ -33,6 +33,7 @@ class MiniCpmoDsparkDrafter {
   static constexpr std::uint32_t kQDim = kNumQHeads * kHeadDim;    // 2048
   static constexpr std::uint32_t kKvDim = kNumKvHeads * kHeadDim;  // 512
   static constexpr std::uint32_t kBlockSize = 15u;
+  static constexpr std::uint32_t kVerifyBlockSize = kBlockSize + 1u;  // 16: anchor + 15 drafts
   static constexpr std::uint32_t kMaskTokenId = 248142u;
   static constexpr std::uint32_t kVocabSize = 248168u;
   static constexpr std::uint32_t kMarkovRank = 256u;
@@ -88,18 +89,20 @@ class MiniCpmoDsparkDrafter {
                                     std::uint32_t pos0, void* stream,
                                     std::string* err_out = nullptr);
 
-  /// Run the 5-layer bidirectional DSpark-15 drafter + shared Q2-exact LM head +
+  /// Run the 5-layer bidirectional DSpark-15 drafter + shared LM head +
   /// Cauchy-Schwarz exact Markov rank-256 + confidence head (CUDA-graphed per bank!).
-  /// Produces `out_block[0..14]` (`out_block[0] == anchor_token`) and `out_conf[0..14]`.
+  /// Produces `out_block[0..15]` (`out_block[0] == anchor_token`, `out_block[1..15]` = 15 drafts)
+  /// and `out_conf[0..15]`.
   [[nodiscard]] bool propose(int bank, std::uint32_t anchor_token, std::uint32_t position,
                              const void* d_target_embed, const void* d_lm_head_w,
                              const float* d_lm_head_row_scale, bool lm_head_is_fp8,
                              const Q2LmHeadView* q2_lm_head, void* d_shared_logits,
-                             std::uint32_t out_block[kBlockSize], float out_conf[kBlockSize],
-                             void* stream, std::string* err_out = nullptr);
+                             std::uint32_t out_block[kVerifyBlockSize],
+                             float out_conf[kVerifyBlockSize], void* stream,
+                             std::string* err_out = nullptr);
 
   /// Choose optimal verify width `K in [2, max_k]` from per-draft confidence scores.
-  [[nodiscard]] static std::uint32_t choose_verify_k(const float conf[kBlockSize],
+  [[nodiscard]] static std::uint32_t choose_verify_k(const float conf[kVerifyBlockSize],
                                                      std::uint32_t max_k,
                                                      float cum_threshold = 0.20f,
                                                      std::uint32_t ctx_len = 0u) noexcept;

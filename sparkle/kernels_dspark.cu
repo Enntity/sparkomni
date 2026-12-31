@@ -951,7 +951,7 @@ __global__ void dspark_base_argmax_rows_kernel(const __nv_bfloat16* __restrict__
   if (r == 0u && tid == 0u) {
     d_draft_toks[0] = *d_anchor_tok;
     d_draft_conf[0] = 1.0f;
-    asm volatile("st.global.cg.s32 [%0], 0;" :: "l"(&sc->seed_ready) : "memory");
+    asm volatile("st.global.cg.s32 [%0], -1;" :: "l"(&sc->seed_ready) : "memory");
     asm volatile("st.global.cg.u32 [%0], 0;" :: "l"(&sc->done_cnt) : "memory");
     asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(&sc->cum_conf), "f"(1.0f) : "memory");
     asm volatile("st.global.cg.s32 [%0], 0;" :: "l"(&sc->stop_flag) : "memory");
@@ -1065,7 +1065,7 @@ __global__ void dspark_markov_seed_conf_kernel(
   const std::uint32_t lane = tid & 31u;
   const std::uint32_t warp = tid >> 5;
 
-  const std::uint32_t prev = d_draft_toks[row_idx - 1u];
+  const std::uint32_t prev = d_draft_toks[row_idx];
   const std::uint32_t v0 = sc->base_v0[row_idx];
 
   const float m1_v =
@@ -1128,9 +1128,9 @@ __global__ void dspark_markov_seed_conf_kernel(
 
     if (conf_w != nullptr) {
       if (conf_b != nullptr) t_cd += __bfloat162float(conf_b[0]);
-      d_draft_conf[row_idx] = 1.0f / (1.0f + expf(-t_cd));
+      d_draft_conf[row_idx + 1u] = 1.0f / (1.0f + expf(-t_cd));
     } else {
-      d_draft_conf[row_idx] = 1.0f;
+      d_draft_conf[row_idx + 1u] = 1.0f;
     }
   }
 }
@@ -1343,7 +1343,7 @@ __global__ void dspark_markov_reduce_winners_kernel(const MarkovScratch* __restr
         mi = s_i[w];
       }
     }
-    d_draft_toks[row_idx] = (d_hot_ids != nullptr) ? d_hot_ids[mi] : mi;
+    d_draft_toks[row_idx + 1u] = (d_hot_ids != nullptr) ? d_hot_ids[mi] : mi;
   }
 }
 
@@ -1472,13 +1472,13 @@ __global__ void __launch_bounds__(256, 1) dspark_markov_hot_fp8_allrows_kernel(
         if (conf_b != nullptr) t_cd += __bfloat162float(conf_b[0]);
         conf_r = 1.0f / (1.0f + expf(-t_cd));
       }
-      d_draft_conf[r] = conf_r;
+      d_draft_conf[r + 1u] = conf_r;
       const float cc = __ldcg(&sc->cum_conf) * conf_r;
       asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(&sc->cum_conf), "f"(cc) : "memory");
-      if (allow_early_exit != 0u && ((r >= 4u && cc < 0.03f) || (r >= 8u && cc < 0.12f))) {
+      if (allow_early_exit != 0u && ((r >= 3u && cc < 0.03f) || (r >= 7u && cc < 0.12f))) {
         for (std::uint32_t rr = r; rr < block_size; ++rr) {
-          d_draft_conf[rr] = 0.0f;
-          d_draft_toks[rr] = 0u;
+          d_draft_conf[rr + 1u] = 0.0f;
+          d_draft_toks[rr + 1u] = 0u;
         }
         asm volatile("st.global.cg.s32 [%0], 1;" :: "l"(&sc->stop_flag) : "memory");
       }
@@ -1499,11 +1499,11 @@ __global__ void __launch_bounds__(256, 1) dspark_markov_hot_fp8_allrows_kernel(
     }
   };
 
-  if (blockIdx.x == 0u && block_size > 1u) {
-    seed_row(1u, d_draft_toks[0]);
+  if (blockIdx.x == 0u && block_size > 0u) {
+    seed_row(0u, d_draft_toks[0]);
   }
 
-  for (std::uint32_t r = 1u; r < block_size; ++r) {
+  for (std::uint32_t r = 0u; r < block_size; ++r) {
     if (tid == 0u) {
       while (atomicAdd(&sc->seed_ready, 0) < static_cast<int>(r)) {
       }
@@ -1758,7 +1758,7 @@ __global__ void __launch_bounds__(256, 1) dspark_markov_hot_fp8_allrows_kernel(
         }
         if (lane == 0u) {
           const std::uint32_t tok = (d_hot_ids != nullptr) ? d_hot_ids[bi] : bi;
-          d_draft_toks[r] = tok;
+          d_draft_toks[r + 1u] = tok;
           s_win_tok = tok;
         }
       }
@@ -1977,7 +1977,7 @@ void launch_dspark_markov_conf_step(const void* base_logits_bf16, const void* h_
     return;
   }
 
-  for (std::uint32_t r = 1u; r < block_size; ++r) {
+  for (std::uint32_t r = 0u; r < block_size; ++r) {
     launch_pdl(dspark_markov_seed_conf_kernel, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
                static_cast<const __nv_bfloat16*>(base_logits_bf16),
                static_cast<const __nv_bfloat16*>(h_norm_bf16),

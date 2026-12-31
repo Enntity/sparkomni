@@ -638,9 +638,12 @@ void launch_attn_decode_gqa8_fp8_splitk(
                                  static_cast<int>(sizeof(Smq2DecodeSelSmem)));
       mq_smem_configured = true;
     }
+    // Default to exact per-token Q2_g32 decode scoring (ZERO 4-token post-RoPE key averaging,
+    // 100.0% top-3 peak recall on dense 2-hop needle tables at 64K-262K!).
+    // Set GLITTER_MINICPMO_SMQ2_DEC_NVFP4=1 for experimental K_mean4 NVFP4 decode scoring.
     static const bool allow_dec_nvfp4 = []() {
       const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_DEC_NVFP4");
-      return !(e && std::strcmp(e, "0") == 0);
+      return (e && std::strcmp(e, "1") == 0);
     }();
     static const bool allow_mq_decode = []() {
       const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_MQ_DECODE");

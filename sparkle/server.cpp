@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -170,6 +171,39 @@ struct JParser {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
   }
 
+  bool parse_hex4(std::uint32_t& out) {
+    if (p + 4 > end) return false;
+    std::uint32_t v = 0u;
+    for (int i = 0; i < 4; ++i) {
+      char c = *p++;
+      v <<= 4;
+      if (c >= '0' && c <= '9') v |= static_cast<std::uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') v |= static_cast<std::uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') v |= static_cast<std::uint32_t>(c - 'A' + 10);
+      else return false;
+    }
+    out = v;
+    return true;
+  }
+
+  static void append_utf8_cp(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7Fu) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+      out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+      out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  }
+
   bool parse_str(std::string& out) {
     ws();
     if (p >= end || *p != '"') return false;
@@ -190,6 +224,22 @@ struct JParser {
           case 'n': out.push_back('\n'); break;
           case 'r': out.push_back('\r'); break;
           case 't': out.push_back('\t'); break;
+          case 'u': {
+            std::uint32_t cp = 0u;
+            if (!parse_hex4(cp)) return false;
+            if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+              const char* saved = p;
+              p += 2;
+              std::uint32_t lo = 0u;
+              if (parse_hex4(lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+              } else {
+                p = saved;
+              }
+            }
+            append_utf8_cp(out, cp);
+            break;
+          }
           default: out.push_back(e); break;
         }
       } else {
@@ -286,7 +336,9 @@ struct JParser {
         ok = true;
       }
     }
-    if (ok) v.raw_slice.assign(s0, static_cast<std::size_t>(p - s0));
+    if (ok && v.kind == JVal::Object) {
+      v.raw_slice.assign(s0, static_cast<std::size_t>(p - s0));
+    }
     return ok;
   }
 };
@@ -445,13 +497,23 @@ const char* mime_for_ext(std::string_view ext) {
 
 struct ChatJob {
   bool raw_prompt{false};
+  bool has_token_ids{false};
+  bool add_special_tokens{true};
+  bool echo{false};
+  bool want_legacy_logprobs{false};
+  bool want_prompt_logprobs_vllm{false};
+  bool include_usage{true};
   bool warm_only{false};
   bool want_stream{false};
   int requested_bank{-1};  // -1 = automatic prefix-aware & capacity-aware bank routing
   bool force_bank{false};
   int fd{-1};
 
+  std::string completion_id;
+  std::string response_model;
+  std::int64_t created_ts{0};
   std::string raw_prompt_text;
+  std::vector<std::uint32_t> prompt_token_ids;
   std::vector<ChatMessage> messages;
   MiniCpmoEngine::DecodedChatMedia media;
   GenerateParams params;
@@ -550,15 +612,99 @@ std::string build_timing_json(const GenerateResult& out) {
   return timing_ss.str();
 }
 
-std::string build_chat_completion_json(const GenerateResult& out, std::string_view model_id,
+std::int64_t unix_now_s() noexcept {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string sanitize_utf8_json(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  const std::size_t n = s.size();
+  std::size_t i = 0;
+  auto push_fffd = [&]() { out.append("\xEF\xBF\xBD", 3); };
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80u) {
+      out.push_back(static_cast<char>(c0));
+      ++i;
+    } else if ((c0 & 0xE0u) == 0xC0u) {
+      if (i + 1 < n) {
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        const std::uint32_t cp = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+        if ((c1 & 0xC0u) == 0x80u && cp >= 0x80u) {
+          out.append(s.data() + i, 2);
+          i += 2;
+          continue;
+        }
+      }
+      push_fffd();
+      ++i;
+    } else if ((c0 & 0xF0u) == 0xE0u) {
+      if (i + 2 < n) {
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+        const std::uint32_t cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && cp >= 0x800u &&
+            !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+          out.append(s.data() + i, 3);
+          i += 3;
+          continue;
+        }
+      }
+      push_fffd();
+      ++i;
+    } else if ((c0 & 0xF8u) == 0xF0u) {
+      if (i + 3 < n) {
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+        const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+        const std::uint32_t cp = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) |
+                                 ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u &&
+            cp >= 0x10000u && cp <= 0x10FFFFu) {
+          out.append(s.data() + i, 4);
+          i += 4;
+          continue;
+        }
+      }
+      push_fffd();
+      ++i;
+    } else {
+      push_fffd();
+      ++i;
+    }
+  }
+  return out;
+}
+
+void append_json_bytes_array(std::ostringstream& oss, std::string_view s) {
+  oss << "[";
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (i) oss << ",";
+    oss << static_cast<unsigned int>(static_cast<unsigned char>(s[i]));
+  }
+  oss << "]";
+}
+
+bool is_valid_model_id(std::string_view requested, std::string_view configured) noexcept {
+  if (requested.empty()) return true;
+  return requested == configured || requested == "minicpm-o-5.5";
+}
+
+std::string build_chat_completion_json(const GenerateResult& out, const MiniCpmoTokenizer& tok,
+                                       std::string_view model_id, std::string_view completion_id,
+                                       std::int64_t created_ts, bool include_logprobs,
                                        const std::string& timing_json) {
   std::ostringstream oss;
-  oss << std::setprecision(6)
-      << "{\"id\":\"chatcmpl-glitter-minicpmo\",\"object\":\"chat.completion\","
-      << "\"model\":\"" << json::escape(model_id) << "\",\"choices\":[{\"index\":0,\"message\":{"
-      << "\"role\":\"assistant\",\"content\":\"" << json::escape(out.content) << "\"";
+  oss << std::setprecision(6) << "{\"id\":\"" << json::escape(completion_id)
+      << "\",\"object\":\"chat.completion\",\"created\":" << created_ts << ",\"model\":\""
+      << json::escape(model_id) << "\",\"choices\":[{\"index\":0,\"message\":{"
+      << "\"role\":\"assistant\",\"content\":\"" << json::escape(sanitize_utf8_json(out.content))
+      << "\"";
   if (!out.thinking.empty()) {
-    oss << ",\"reasoning_content\":\"" << json::escape(out.thinking) << "\"";
+    oss << ",\"reasoning_content\":\"" << json::escape(sanitize_utf8_json(out.thinking)) << "\"";
   }
   if (!out.tool_calls.empty()) {
     oss << ",\"tool_calls\":[";
@@ -571,8 +717,164 @@ std::string build_chat_completion_json(const GenerateResult& out, std::string_vi
     }
     oss << "]";
   }
-  oss << "},\"finish_reason\":\"" << json::escape(out.finish_reason) << "\"}],"
+  oss << "},\"logprobs\":";
+  if (include_logprobs) {
+    oss << "{\"content\":[";
+    for (std::size_t i = 0; i < out.token_logprobs.size(); ++i) {
+      if (i) oss << ",";
+      const auto& lp = out.token_logprobs[i];
+      const std::string tstr = tok.decode_token(lp.token_id, false);
+      oss << "{\"token\":\"" << json::escape(sanitize_utf8_json(tstr)) << "\",\"logprob\":"
+          << lp.logprob << ",\"bytes\":";
+      append_json_bytes_array(oss, tstr);
+      oss << ",\"top_logprobs\":[";
+      for (std::size_t j = 0; j < lp.top_logprobs.size(); ++j) {
+        if (j) oss << ",";
+        const std::string ts = tok.decode_token(lp.top_logprobs[j].first, false);
+        oss << "{\"token\":\"" << json::escape(sanitize_utf8_json(ts)) << "\",\"logprob\":"
+            << lp.top_logprobs[j].second << ",\"bytes\":";
+        append_json_bytes_array(oss, ts);
+        oss << "}";
+      }
+      oss << "]}";
+    }
+    oss << "]}";
+  } else {
+    oss << "null";
+  }
+  oss << ",\"finish_reason\":\"" << json::escape(out.finish_reason) << "\"}],"
       << "\"usage\":{\"prompt_tokens\":" << out.prompt_tokens
+      << ",\"completion_tokens\":" << out.completion_tokens
+      << ",\"total_tokens\":" << (out.prompt_tokens + out.completion_tokens)
+      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << out.cached_tokens << "}},"
+      << "\"timing\":" << timing_json << "}";
+  return oss.str();
+}
+
+std::string build_vllm_prompt_logprobs_json(const std::vector<TokenLogprob>& plps,
+                                            const MiniCpmoTokenizer& tok,
+                                            std::uint32_t prompt_top_k) {
+  std::ostringstream oss;
+  oss << std::setprecision(6) << "[";
+  for (std::size_t i = 0; i < plps.size(); ++i) {
+    if (i) oss << ",";
+    const auto& lp = plps[i];
+    if (!lp.has_logprob) {
+      oss << "null";
+      continue;
+    }
+    const std::string tstr = sanitize_utf8_json(tok.decode_token(lp.token_id, false));
+    oss << "{\"" << lp.token_id << "\":{\"logprob\":" << lp.logprob << ",\"rank\":" << lp.rank
+        << ",\"decoded_token\":\"" << json::escape(tstr) << "\"}";
+    if (prompt_top_k > 0u) {
+      const std::size_t lim = std::min<std::size_t>(prompt_top_k, lp.top_logprobs.size());
+      for (std::size_t j = 0; j < lim; ++j) {
+        const std::uint32_t tid = lp.top_logprobs[j].first;
+        if (tid == lp.token_id) continue;
+        const std::string ts = sanitize_utf8_json(tok.decode_token(tid, false));
+        oss << ",\"" << tid << "\":{\"logprob\":" << lp.top_logprobs[j].second
+            << ",\"rank\":" << (j + 1u) << ",\"decoded_token\":\"" << json::escape(ts) << "\"}";
+      }
+    }
+    oss << "}";
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::string build_text_completion_json(const ChatJob& job, const GenerateResult& out,
+                                       const MiniCpmoTokenizer& tok, std::string_view model_id,
+                                       const std::string& timing_json) {
+  std::string text = sanitize_utf8_json(out.content);
+  if (job.echo) {
+    const std::string echoed =
+        sanitize_utf8_json(job.has_token_ids ? tok.decode(job.gen.prep.prompt_ids, false)
+                                             : job.raw_prompt_text);
+    text = echoed + text;
+  }
+
+  std::string plp_json;
+  if (job.want_prompt_logprobs_vllm) {
+    plp_json = build_vllm_prompt_logprobs_json(out.prompt_logprobs, tok,
+                                               job.params.prompt_top_logprobs);
+  }
+
+  std::ostringstream oss;
+  oss << std::setprecision(6) << "{\"id\":\"" << json::escape(job.completion_id)
+      << "\",\"object\":\"text_completion\",\"created\":" << job.created_ts << ",\"model\":\""
+      << json::escape(model_id) << "\",\"choices\":[{\"index\":0,\"text\":\"" << json::escape(text)
+      << "\",\"logprobs\":";
+  if (job.want_legacy_logprobs) {
+    std::vector<const TokenLogprob*> seq;
+    if (job.echo) {
+      seq.reserve(out.prompt_logprobs.size() + out.token_logprobs.size());
+      for (const auto& p : out.prompt_logprobs) seq.push_back(&p);
+    }
+    for (const auto& g : out.token_logprobs) seq.push_back(&g);
+
+    std::vector<std::string> tok_strs;
+    std::vector<std::size_t> offsets;
+    tok_strs.reserve(seq.size());
+    offsets.reserve(seq.size());
+    std::size_t off = 0;
+    for (const auto* lp : seq) {
+      std::string s = sanitize_utf8_json(tok.decode_token(lp->token_id, false));
+      offsets.push_back(off);
+      off += s.size();
+      tok_strs.push_back(std::move(s));
+    }
+    oss << "{\"tokens\":[";
+    for (std::size_t i = 0; i < tok_strs.size(); ++i) {
+      if (i) oss << ",";
+      oss << "\"" << json::escape(tok_strs[i]) << "\"";
+    }
+    oss << "],\"token_logprobs\":[";
+    for (std::size_t i = 0; i < seq.size(); ++i) {
+      if (i) oss << ",";
+      if (!seq[i]->has_logprob) oss << "null";
+      else oss << seq[i]->logprob;
+    }
+    oss << "],\"top_logprobs\":[";
+    for (std::size_t i = 0; i < seq.size(); ++i) {
+      if (i) oss << ",";
+      const auto* lp = seq[i];
+      if (!lp->has_logprob) {
+        oss << "null";
+        continue;
+      }
+      oss << "{";
+      bool first = true;
+      bool saw_self = false;
+      for (const auto& [tid, val] : lp->top_logprobs) {
+        if (!first) oss << ",";
+        first = false;
+        if (tid == lp->token_id) saw_self = true;
+        oss << "\"" << json::escape(sanitize_utf8_json(tok.decode_token(tid, false))) << "\":"
+            << val;
+      }
+      if (!saw_self) {
+        if (!first) oss << ",";
+        oss << "\"" << json::escape(tok_strs[i]) << "\":" << lp->logprob;
+      }
+      oss << "}";
+    }
+    oss << "],\"text_offset\":[";
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      if (i) oss << ",";
+      oss << offsets[i];
+    }
+    oss << "]}";
+  } else {
+    oss << "null";
+  }
+  if (job.want_prompt_logprobs_vllm) {
+    oss << ",\"prompt_logprobs\":" << plp_json;
+  }
+  oss << ",\"finish_reason\":\"" << json::escape(out.finish_reason) << "\"}]";
+  if (job.want_prompt_logprobs_vllm) {
+    oss << ",\"prompt_logprobs\":" << plp_json;
+  }
+  oss << ",\"usage\":{\"prompt_tokens\":" << out.prompt_tokens
       << ",\"completion_tokens\":" << out.completion_tokens
       << ",\"total_tokens\":" << (out.prompt_tokens + out.completion_tokens)
       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << out.cached_tokens << "}},"
@@ -700,9 +1002,21 @@ class OmniScheduler {
         (void)send_all(job->fd, kDone, std::strlen(kDone));
       }
       complete_chat(job, 200, {});
+    } else if (job->raw_prompt) {
+      complete_chat(
+          job, 200,
+          build_text_completion_json(*job, job->gen.out, engine_.tokenizer(),
+                                     job->response_model.empty() ? std::string_view(cfg_.model_id)
+                                                                 : std::string_view(job->response_model),
+                                     timing_json));
     } else {
       complete_chat(job, 200,
-                    build_chat_completion_json(job->gen.out, cfg_.model_id, timing_json));
+                    build_chat_completion_json(
+                        job->gen.out, engine_.tokenizer(),
+                        job->response_model.empty() ? std::string_view(cfg_.model_id)
+                                                    : std::string_view(job->response_model),
+                        job->completion_id, job->created_ts, job->params.return_logprobs,
+                        timing_json));
     }
   }
 
@@ -952,7 +1266,10 @@ class OmniScheduler {
       if (b == 0 && dup_pin) continue;
       const std::uint32_t cap = engine_.bank_max_ctx(b);
       if (plen > cap) continue;
-      const std::size_t match = engine_.bank_prefix_match_len(b, job.prep.prompt_ids);
+      const std::size_t match =
+          job.params.return_prompt_logprobs
+              ? 0u
+              : engine_.bank_prefix_match_len(b, job.prep.prompt_ids, job.params.cache_salt);
       bool better = false;
       if (best_b < 0) {
         better = true;
@@ -999,7 +1316,12 @@ class OmniScheduler {
         std::string err;
         bool ok = false;
         if (job->raw_prompt) {
-          ok = engine_.prepare_raw_prompt(job->raw_prompt_text, job->prep, &err);
+          if (job->has_token_ids) {
+            ok = engine_.prepare_token_ids_prompt(job->prompt_token_ids, job->prep, &err);
+          } else {
+            ok = engine_.prepare_raw_prompt(job->raw_prompt_text, job->prep, &err,
+                                            job->add_special_tokens);
+          }
         } else {
           ok = engine_.prepare_chat_prompt(job->messages, &job->media, job->params, job->prep,
                                            stream_, &err);
@@ -1057,10 +1379,16 @@ class OmniScheduler {
         auto sctx = std::make_shared<SseEmitCtx>(SseEmitCtx{job.get(), &shutdown_});
         StreamSink sink{direct_sse_emit, sctx.get()};
         const bool start_th = !job->raw_prompt && job->prep.start_in_thinking;
-        job->streamer = std::make_unique<MiniCpmoSseStreamer>(sink, cfg_.model_id, start_th);
-        job->params.on_token = [j = job.get(), sctx, eng = &engine_](std::uint32_t id,
-                                                                      std::string_view piece) {
-          return j->streamer->on_token(id, piece, eng->tokenizer());
+        const std::string& resp_model =
+            job->response_model.empty() ? cfg_.model_id : job->response_model;
+        job->streamer = std::make_unique<MiniCpmoSseStreamer>(
+            sink, resp_model, start_th, job->completion_id, job->raw_prompt,
+            job->params.ignore_eos, job->include_usage, job->created_ts,
+            job->params.tool_schema_jsons.empty() ? nullptr : &job->params.tool_schema_jsons);
+        job->params.on_token_lp = [j = job.get(), sctx, eng = &engine_](
+                                      std::uint32_t id, std::string_view piece,
+                                      const TokenLogprob* lp) {
+          return j->streamer->on_token(id, piece, eng->tokenizer(), lp);
         };
       }
 
@@ -1186,17 +1514,38 @@ class OmniScheduler {
       }
 
       // 5. Advance ONE decode step across ALL active decoders simultaneously!
+      // Exact-logprob requests step individually so they get full-vocab exact LSE.
+      std::vector<std::shared_ptr<ChatJob>> lp_decoders;
       std::vector<std::shared_ptr<ChatJob>> decoders;
       std::vector<MiniCpmoEngine::ActiveGenState*> gen_ptrs;
       decoders.reserve(active_jobs_.size());
       gen_ptrs.reserve(active_jobs_.size());
       for (auto& job : active_jobs_) {
         if (job->gen.phase == MiniCpmoEngine::ActiveGenState::Phase::Decode) {
-          decoders.push_back(job);
-          gen_ptrs.push_back(&job->gen);
+          if (job->gen.params.return_logprobs) {
+            lp_decoders.push_back(job);
+          } else {
+            decoders.push_back(job);
+            gen_ptrs.push_back(&job->gen);
+          }
         }
       }
-      active_batch_.store(gen_ptrs.size(), std::memory_order_release);
+      active_batch_.store(gen_ptrs.size() + lp_decoders.size(), std::memory_order_release);
+
+      for (auto& lj : lp_decoders) {
+        std::string err;
+        if (!engine_.step_active_decode_single(lj->gen, stream_, &err)) {
+          fail_active_chat(lj, err.empty() ? "decode failed" : err);
+          active_jobs_.erase(std::remove(active_jobs_.begin(), active_jobs_.end(), lj),
+                             active_jobs_.end());
+        } else if (lj->gen.phase == MiniCpmoEngine::ActiveGenState::Phase::Done) {
+          finalize_finished_chat(lj);
+          active_jobs_.erase(std::remove(active_jobs_.begin(), active_jobs_.end(), lj),
+                             active_jobs_.end());
+        }
+        single_steps_.fetch_add(1u, std::memory_order_relaxed);
+        did_work = true;
+      }
 
       if (!gen_ptrs.empty()) {
         std::string err;
@@ -1328,18 +1677,216 @@ bool serve_static_file(int fd, const ServerState& st, std::string_view req_path)
   return true;
 }
 
-bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, ChatJob& job,
-                    std::string& err_out) {
+bool parse_int_in_range(const JVal& v, std::int64_t lo, std::int64_t hi, std::int64_t& out) {
+  if (v.kind != JVal::Number || !std::isfinite(v.nval)) return false;
+  if (std::floor(v.nval) != v.nval) return false;
+  if (v.nval < static_cast<double>(lo) || v.nval > static_cast<double>(hi)) return false;
+  out = static_cast<std::int64_t>(v.nval);
+  return true;
+}
+
+void parse_messages_array(const JVal& ms, std::vector<ChatMessage>& out) {
+  for (const auto& item : ms.arr) {
+    if (item.kind != JVal::Object) continue;
+    ChatMessage cm;
+    if (const auto* r = item.get("role"); r && r->kind == JVal::String) cm.role = r->sval;
+    if (const auto* nm = item.get("name"); nm && nm->kind == JVal::String) cm.name = nm->sval;
+    if (const auto* tid = item.get("tool_call_id"); tid && tid->kind == JVal::String) {
+      cm.tool_call_id = tid->sval;
+    }
+    if (const auto* c = item.get("content")) {
+      if (c->kind == JVal::String) {
+        cm.content = c->sval;
+      } else if (c->kind == JVal::Array) {
+        for (const auto& part : c->arr) {
+          if (part.kind == JVal::String) {
+            cm.parts.push_back(ContentPart{ContentPart::Kind::Text, part.sval, {}});
+          } else if (part.kind == JVal::Object) {
+            const auto* pt = part.get("type");
+            const std::string ptype = (pt && pt->kind == JVal::String) ? pt->sval : "";
+            if (ptype == "image_url" || ptype == "image") {
+              std::string murl;
+              if (const auto* iu = part.get("image_url")) {
+                if (iu->kind == JVal::String) murl = iu->sval;
+                else if (iu->kind == JVal::Object) {
+                  if (const auto* u = iu->get("url"); u && u->kind == JVal::String) murl = u->sval;
+                }
+              } else if (const auto* u = part.get("url"); u && u->kind == JVal::String) {
+                murl = u->sval;
+              } else if (const auto* im = part.get("image"); im && im->kind == JVal::String) {
+                murl = im->sval;
+              }
+              cm.parts.push_back(ContentPart{ContentPart::Kind::Image, {}, std::move(murl)});
+            } else if (ptype == "input_audio" || ptype == "audio_url" || ptype == "audio") {
+              std::string murl;
+              if (const auto* ia = part.get("input_audio")) {
+                if (ia->kind == JVal::String) murl = ia->sval;
+                else if (ia->kind == JVal::Object) {
+                  if (const auto* d = ia->get("data"); d && d->kind == JVal::String) murl = d->sval;
+                }
+              } else if (const auto* au = part.get("audio_url")) {
+                if (au->kind == JVal::String) murl = au->sval;
+                else if (au->kind == JVal::Object) {
+                  if (const auto* u = au->get("url"); u && u->kind == JVal::String) murl = u->sval;
+                }
+              } else if (const auto* d = part.get("data"); d && d->kind == JVal::String) {
+                murl = d->sval;
+              }
+              cm.parts.push_back(ContentPart{ContentPart::Kind::Audio, {}, std::move(murl)});
+            } else if (const auto* t = part.get("text"); t && t->kind == JVal::String) {
+              cm.parts.push_back(ContentPart{ContentPart::Kind::Text, t->sval, {}});
+            }
+          }
+        }
+      }
+    }
+    if (const auto* rc = item.get("reasoning_content"); rc && rc->kind == JVal::String) {
+      cm.reasoning_content = rc->sval;
+    }
+    if (const auto* tcs = item.get("tool_calls"); tcs && tcs->kind == JVal::Array) {
+      for (const auto& tci : tcs->arr) {
+        if (tci.kind != JVal::Object) continue;
+        ToolCall tc;
+        if (const auto* id = tci.get("id"); id && id->kind == JVal::String) tc.id = id->sval;
+        const JVal* fn = tci.get("function");
+        if (!fn || fn->kind != JVal::Object) fn = &tci;
+        if (const auto* nm = fn->get("name"); nm && nm->kind == JVal::String) tc.name = nm->sval;
+        if (const auto* ar = fn->get("arguments")) {
+          tc.arguments_json = (ar->kind == JVal::String) ? ar->sval : ar->raw_slice;
+        }
+        if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
+      }
+    }
+    out.push_back(std::move(cm));
+  }
+}
+
+bool parse_token_id_array(const JVal& arr, std::uint32_t vocab_size, std::uint32_t max_ctx,
+                          std::vector<std::uint32_t>& out, std::string& err_out) {
+  if (arr.kind != JVal::Array || arr.arr.empty()) {
+    err_out = "Empty token-ID prompt array";
+    return false;
+  }
+  if (max_ctx > 0u && arr.arr.size() > max_ctx) {
+    err_out = "Prompt (" + std::to_string(arr.arr.size()) + " tokens) exceeds server max_ctx (" +
+              std::to_string(max_ctx) + ")";
+    return false;
+  }
+  out.clear();
+  out.reserve(arr.arr.size());
+  for (std::size_t i = 0; i < arr.arr.size(); ++i) {
+    std::int64_t id = 0;
+    if (!parse_int_in_range(arr.arr[i], 0, static_cast<std::int64_t>(vocab_size) - 1, id)) {
+      err_out = "Invalid token ID at index " + std::to_string(i) + " (expected integer in 0.." +
+                std::to_string(vocab_size - 1u) + ")";
+      return false;
+    }
+    out.push_back(static_cast<std::uint32_t>(id));
+  }
+  return true;
+}
+
+bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload,
+                    const OmniServerConfig& cfg, std::uint32_t vocab_size, std::uint32_t max_ctx,
+                    ChatJob& job, int& err_status, std::string& err_out) {
+  err_status = 400;
   JVal root;
   JParser jp{payload.data(), payload.data() + payload.size()};
   if (!jp.parse(root) || root.kind != JVal::Object) {
     err_out = "Invalid JSON payload";
     return false;
   }
+
+  // Validate model name (return 404 for unknown models per OpenAI API contract)
+  job.response_model = cfg.model_id;
+  if (const auto* m = root.get("model")) {
+    if (m->kind != JVal::String) {
+      err_out = "Field 'model' must be a string";
+      return false;
+    }
+    if (!is_valid_model_id(m->sval, cfg.model_id)) {
+      err_status = 404;
+      err_out = "Model not found: " + m->sval;
+      return false;
+    }
+    if (!m->sval.empty()) job.response_model = m->sval;
+  }
+
+  // Explicitly reject unsupported generation controls instead of silently ignoring them
+  if (const auto* v = root.get("n"); v && v->kind != JVal::Null) {
+    std::int64_t nval = 0;
+    if (!parse_int_in_range(*v, 1, 1, nval)) {
+      err_out = "Unsupported parameter: n (only n=1 is supported)";
+      return false;
+    }
+  }
+  if (const auto* v = root.get("best_of"); v && v->kind != JVal::Null) {
+    std::int64_t bval = 0;
+    if (!parse_int_in_range(*v, 1, 1, bval)) {
+      err_out = "Unsupported parameter: best_of (only best_of=1 is supported)";
+      return false;
+    }
+  }
+  if (const auto* v = root.get("use_beam_search"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::Bool || v->bval) {
+      err_out = "Unsupported parameter: use_beam_search";
+      return false;
+    }
+  }
+  if (const auto* v = root.get("suffix"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::String || !v->sval.empty()) {
+      err_out = "Unsupported parameter: suffix";
+      return false;
+    }
+  }
+  for (const char* unsup :
+       {"guided_regex", "guided_choice", "guided_grammar", "guided_decoding_backend",
+        "guided_json"}) {
+    if (const auto* v = root.get(unsup); v && v->kind != JVal::Null) {
+      err_out = std::string("Unsupported parameter: ") + unsup;
+      return false;
+    }
+  }
+  if (const auto* rf = root.get("response_format"); rf && rf->kind != JVal::Null) {
+    if (rf->kind != JVal::Object) {
+      err_out = "Field 'response_format' must be an object";
+      return false;
+    }
+    const auto* rft = rf->get("type");
+    if (!rft || rft->kind != JVal::String ||
+        (rft->sval != "text" && rft->sval != "json_object" && rft->sval != "json_schema")) {
+      err_out = "Unsupported response_format type (supported: text, json_object, json_schema)";
+      return false;
+    }
+  }
+
   job.raw_prompt = raw_prompt;
   job.warm_only = warm_only;
+  job.completion_id = make_unique_id(raw_prompt ? "cmpl-" : "chatcmpl-");
+  job.params.request_id = job.completion_id;
+  job.created_ts = unix_now_s();
+
   if (!warm_only) {
-    if (const auto* s = root.get("stream"); s && s->kind == JVal::Bool) job.want_stream = s->bval;
+    if (const auto* s = root.get("stream"); s && s->kind != JVal::Null) {
+      if (s->kind != JVal::Bool) {
+        err_out = "Field 'stream' must be a boolean";
+        return false;
+      }
+      job.want_stream = s->bval;
+    }
+  }
+  if (const auto* so = root.get("stream_options"); so && so->kind != JVal::Null) {
+    if (so->kind != JVal::Object) {
+      err_out = "Field 'stream_options' must be an object";
+      return false;
+    }
+    if (const auto* iu = so->get("include_usage"); iu && iu->kind != JVal::Null) {
+      if (iu->kind != JVal::Bool) {
+        err_out = "Field 'stream_options.include_usage' must be a boolean";
+        return false;
+      }
+      job.include_usage = iu->bval;
+    }
   }
   if (const auto* v = root.get("kv_bank"); v && v->kind == JVal::Number) {
     job.requested_bank = static_cast<int>(v->nval);
@@ -1349,16 +1896,88 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, C
   }
 
   auto& params = job.params;
+  params.raw_completion = raw_prompt;
   if (warm_only) {
     params.max_tokens = 0u;
-  } else if (const auto* v = root.get("max_tokens"); v && v->kind == JVal::Number) {
-    params.max_tokens = static_cast<std::uint32_t>(std::max(0.0, v->nval));
-  } else if (const auto* v2 = root.get("max_completion_tokens");
-             v2 && v2->kind == JVal::Number) {
-    params.max_tokens = static_cast<std::uint32_t>(std::max(0.0, v2->nval));
+  } else if (const auto* v = root.get("max_tokens"); v && v->kind != JVal::Null) {
+    std::int64_t mt = 0;
+    if (!parse_int_in_range(*v, 0, 1048576, mt)) {
+      err_out = "Field 'max_tokens' must be a non-negative integer";
+      return false;
+    }
+    params.max_tokens = static_cast<std::uint32_t>(mt);
+  } else if (const auto* v2 = root.get("max_completion_tokens"); v2 && v2->kind != JVal::Null) {
+    std::int64_t mt = 0;
+    if (!parse_int_in_range(*v2, 0, 1048576, mt)) {
+      err_out = "Field 'max_completion_tokens' must be a non-negative integer";
+      return false;
+    }
+    params.max_tokens = static_cast<std::uint32_t>(mt);
+  }
+  if (const auto* v = root.get("min_tokens"); v && v->kind != JVal::Null) {
+    std::int64_t mt = 0;
+    if (!parse_int_in_range(*v, 0, 1048576, mt)) {
+      err_out = "Field 'min_tokens' must be a non-negative integer";
+      return false;
+    }
+    params.min_tokens = static_cast<std::uint32_t>(mt);
+  }
+  if (const auto* v = root.get("ignore_eos"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::Bool) {
+      err_out = "Field 'ignore_eos' must be a boolean";
+      return false;
+    }
+    params.ignore_eos = v->bval;
+  }
+  if (const auto* v = root.get("cache_salt"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::String) {
+      err_out = "Field 'cache_salt' must be a string";
+      return false;
+    }
+    params.cache_salt = v->sval;
+  }
+  if (const auto* v = root.get("add_special_tokens"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::Bool) {
+      err_out = "Field 'add_special_tokens' must be a boolean";
+      return false;
+    }
+    job.add_special_tokens = v->bval;
+  }
+  if (const auto* stp = root.get("stop"); stp && stp->kind != JVal::Null) {
+    if (stp->kind == JVal::String) {
+      if (!stp->sval.empty()) params.stop_sequences.push_back(stp->sval);
+    } else if (stp->kind == JVal::Array) {
+      for (const auto& item : stp->arr) {
+        if (item.kind != JVal::String) {
+          err_out = "Field 'stop' array entries must be strings";
+          return false;
+        }
+        if (!item.sval.empty()) params.stop_sequences.push_back(item.sval);
+      }
+    } else {
+      err_out = "Field 'stop' must be a string or array of strings";
+      return false;
+    }
+  }
+  if (const auto* lb = root.get("logit_bias"); lb && lb->kind != JVal::Null) {
+    if (lb->kind != JVal::Object) {
+      err_out = "Field 'logit_bias' must be an object";
+      return false;
+    }
+    for (const auto& [k, bv] : lb->obj) {
+      char* ep = nullptr;
+      const unsigned long tid = std::strtoul(k.c_str(), &ep, 10);
+      if (ep == k.c_str() || *ep != '\0' || tid >= vocab_size || bv.kind != JVal::Number ||
+          !std::isfinite(bv.nval)) {
+        err_out = "Invalid entry in 'logit_bias'";
+        return false;
+      }
+      params.logit_bias[static_cast<std::uint32_t>(tid)] =
+          static_cast<float>(std::clamp(bv.nval, -100.0, 100.0));
+    }
   }
   if (const auto* v = root.get("temperature"); v && v->kind == JVal::Number) {
-    params.temperature = static_cast<float>(v->nval);
+    params.temperature = static_cast<float>(std::max(0.0, v->nval));
   }
   if (const auto* v = root.get("top_p"); v && v->kind == JVal::Number) {
     params.top_p = static_cast<float>(v->nval);
@@ -1378,12 +1997,73 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, C
   if (const auto* v = root.get("seed"); v && v->kind == JVal::Number) {
     params.seed = static_cast<std::uint64_t>(std::max(0.0, v->nval));
   }
-  if (const auto* v = root.get("enable_thinking"); v && v->kind == JVal::Bool) {
+
+  // Thinking & reasoning_effort controls (explicit validation, never silently dropped)
+  bool has_explicit_thinking = false;
+  bool explicit_thinking = false;
+  if (const auto* v = root.get("enable_thinking"); v && v->kind != JVal::Null) {
+    if (v->kind != JVal::Bool) {
+      err_out = "Field 'enable_thinking' must be a boolean";
+      return false;
+    }
+    has_explicit_thinking = true;
+    explicit_thinking = v->bval;
     params.enable_thinking = v->bval;
-  } else if (const auto* kw = root.get("chat_template_kwargs"); kw && kw->kind == JVal::Object) {
-    if (const auto* et = kw->get("enable_thinking"); et && et->kind == JVal::Bool) {
+  }
+  if (const auto* kw = root.get("chat_template_kwargs"); kw && kw->kind != JVal::Null) {
+    if (kw->kind != JVal::Object) {
+      err_out = "Field 'chat_template_kwargs' must be an object";
+      return false;
+    }
+    const JVal* et = kw->get("enable_thinking");
+    if (!et) et = kw->get("thinking");
+    if (et && et->kind != JVal::Null) {
+      if (et->kind != JVal::Bool) {
+        err_out = "Field 'chat_template_kwargs.enable_thinking' must be a boolean";
+        return false;
+      }
+      has_explicit_thinking = true;
+      explicit_thinking = et->bval;
       params.enable_thinking = et->bval;
     }
+  }
+  if (const auto* re = root.get("reasoning_effort"); re && re->kind != JVal::Null) {
+    if (re->kind != JVal::String) {
+      err_out = "Field 'reasoning_effort' must be a string";
+      return false;
+    }
+    const std::string eff = to_lower_ascii(trim_ws(re->sval));
+    if (eff == "none" || eff == "minimal" || eff == "off") {
+      params.enable_thinking = false;
+      params.thinking_token_budget = 0u;
+    } else if (eff == "low") {
+      if (!has_explicit_thinking || explicit_thinking) {
+        params.enable_thinking = true;
+        params.thinking_token_budget = 1024u;
+      }
+    } else if (eff == "medium") {
+      if (!has_explicit_thinking || explicit_thinking) {
+        params.enable_thinking = true;
+        params.thinking_token_budget = 2048u;
+      }
+    } else if (eff == "high") {
+      if (!has_explicit_thinking || explicit_thinking) {
+        params.enable_thinking = true;
+        params.thinking_token_budget = 8192u;
+      }
+    } else if (eff == "xhigh") {
+      if (!has_explicit_thinking || explicit_thinking) {
+        params.enable_thinking = true;
+        params.thinking_token_budget = 0u;
+      }
+    } else if (eff != "default") {
+      err_out = "Unsupported reasoning_effort: '" + re->sval +
+                "' (expected none, minimal, low, medium, high, xhigh, or default)";
+      return false;
+    }
+  }
+  if (const auto* tb = root.get("thinking_token_budget"); tb && tb->kind == JVal::Number) {
+    params.thinking_token_budget = static_cast<std::uint32_t>(std::max(0.0, tb->nval));
   }
   if (const auto* v = root.get("skip_thinking"); v && v->kind == JVal::Bool && v->bval) {
     params.skip_thinking = true;
@@ -1394,6 +2074,93 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, C
   if (const auto* v = root.get("dspark_verify_rows");
       v && v->kind == JVal::Number && v->nval >= 2.0) {
     params.dspark_verify_rows = static_cast<std::uint32_t>(v->nval);
+  }
+
+  // Logprobs / echo / prompt_logprobs controls
+  if (raw_prompt) {
+    if (const auto* ec = root.get("echo"); ec && ec->kind != JVal::Null) {
+      if (ec->kind != JVal::Bool) {
+        err_out = "Field 'echo' must be a boolean";
+        return false;
+      }
+      job.echo = ec->bval;
+    }
+    if (const auto* lp = root.get("logprobs"); lp && lp->kind != JVal::Null) {
+      if (lp->kind == JVal::Bool) {
+        if (lp->bval) {
+          job.want_legacy_logprobs = true;
+          params.return_logprobs = true;
+          params.top_logprobs = 1u;
+        }
+      } else {
+        std::int64_t k = 0;
+        if (!parse_int_in_range(*lp, 0, 20, k)) {
+          err_out = "Field 'logprobs' on /v1/completions must be null, boolean, or integer 0..20";
+          return false;
+        }
+        job.want_legacy_logprobs = true;
+        params.return_logprobs = true;
+        params.top_logprobs = static_cast<std::uint32_t>(k);
+      }
+    }
+    if (const auto* plp = root.get("prompt_logprobs"); plp && plp->kind != JVal::Null) {
+      if (plp->kind == JVal::Bool) {
+        if (plp->bval) {
+          job.want_prompt_logprobs_vllm = true;
+          params.return_prompt_logprobs = true;
+          params.prompt_top_logprobs = 0u;
+        }
+      } else {
+        std::int64_t k = 0;
+        if (!parse_int_in_range(*plp, 0, 20, k)) {
+          err_out = "Field 'prompt_logprobs' must be null, boolean, or integer 0..20";
+          return false;
+        }
+        job.want_prompt_logprobs_vllm = true;
+        params.return_prompt_logprobs = true;
+        params.prompt_top_logprobs = static_cast<std::uint32_t>(k);
+      }
+    }
+    if (job.echo && job.want_legacy_logprobs) {
+      params.return_prompt_logprobs = true;
+      params.prompt_top_logprobs = std::max(params.prompt_top_logprobs, params.top_logprobs);
+    }
+    if (job.want_stream && (job.want_prompt_logprobs_vllm || job.echo)) {
+      err_out = "Streaming with echo or prompt_logprobs is not supported";
+      return false;
+    }
+  } else {
+    if (const auto* ec = root.get("echo"); ec && ec->kind != JVal::Null) {
+      if (ec->kind != JVal::Bool || ec->bval) {
+        err_out = "Unsupported parameter on /v1/chat/completions: echo";
+        return false;
+      }
+    }
+    if (const auto* plp = root.get("prompt_logprobs"); plp && plp->kind != JVal::Null) {
+      if (plp->kind != JVal::Bool || plp->bval) {
+        err_out = "Field 'prompt_logprobs' is only supported on /v1/completions";
+        return false;
+      }
+    }
+    if (const auto* lp = root.get("logprobs"); lp && lp->kind != JVal::Null) {
+      if (lp->kind != JVal::Bool) {
+        err_out = "Field 'logprobs' on /v1/chat/completions must be a boolean";
+        return false;
+      }
+      params.return_logprobs = lp->bval;
+    }
+    if (const auto* tlp = root.get("top_logprobs"); tlp && tlp->kind != JVal::Null) {
+      std::int64_t k = 0;
+      if (!parse_int_in_range(*tlp, 0, 20, k)) {
+        err_out = "Field 'top_logprobs' must be an integer 0..20";
+        return false;
+      }
+      if (!params.return_logprobs) {
+        err_out = "Field 'top_logprobs' requires 'logprobs: true'";
+        return false;
+      }
+      params.top_logprobs = static_cast<std::uint32_t>(k);
+    }
   }
 
   std::vector<std::string> declared_tools;
@@ -1408,14 +2175,20 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, C
       if (!t.raw_slice.empty()) params.tool_schema_jsons.push_back(t.raw_slice);
     }
   }
-  if (const auto* tc = root.get("tool_choice")) {
+  if (const auto* tc = root.get("tool_choice"); tc && tc->kind != JVal::Null) {
     if (tc->kind == JVal::String) {
-      if (tc->sval == "none") params.tool_choice_mode = inkling::ToolChoiceMode::None;
-      else if (tc->sval == "required") {
+      if (tc->sval == "auto") {
+        params.tool_choice_mode = inkling::ToolChoiceMode::Auto;
+      } else if (tc->sval == "none") {
+        params.tool_choice_mode = inkling::ToolChoiceMode::None;
+      } else if (tc->sval == "required") {
         params.tool_choice_mode =
             (declared_tools.size() == 1) ? inkling::ToolChoiceMode::Named
                                          : inkling::ToolChoiceMode::Required;
         if (declared_tools.size() == 1) params.forced_tool_name = declared_tools[0];
+      } else {
+        err_out = "Unsupported tool_choice value: " + tc->sval;
+        return false;
       }
     } else if (tc->kind == JVal::Object) {
       const JVal* fn = tc->get("function");
@@ -1423,96 +2196,146 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload, C
       if (nm && nm->kind == JVal::String && !nm->sval.empty()) {
         params.tool_choice_mode = inkling::ToolChoiceMode::Named;
         params.forced_tool_name = nm->sval;
+      } else {
+        err_out = "Invalid tool_choice object: missing function name";
+        return false;
       }
+    } else {
+      err_out = "Field 'tool_choice' must be a string or object";
+      return false;
     }
   }
 
   if (raw_prompt) {
     const auto* pr = root.get("prompt");
-    if (!pr || pr->kind != JVal::String) {
+    if (!pr || pr->kind == JVal::Null) {
+      // Optional bounded repeated-token context probe: {"repeat_token": <id>, "count": <N>}
+      const auto* rt = root.get("repeat_token");
+      const auto* cnt = root.get("count");
+      if (rt && cnt) {
+        std::int64_t tid = 0;
+        std::int64_t nrep = 0;
+        if (!parse_int_in_range(*rt, 0, static_cast<std::int64_t>(vocab_size) - 1, tid)) {
+          err_out = "Invalid 'repeat_token' (expected integer in 0.." +
+                    std::to_string(vocab_size - 1u) + ")";
+          return false;
+        }
+        if (!parse_int_in_range(*cnt, 1, static_cast<std::int64_t>(max_ctx), nrep)) {
+          err_out = "Invalid 'count' (expected integer in 1.." + std::to_string(max_ctx) + ")";
+          return false;
+        }
+        job.prompt_token_ids.assign(static_cast<std::size_t>(nrep),
+                                    static_cast<std::uint32_t>(tid));
+        job.has_token_ids = true;
+        return true;
+      }
       err_out = "Missing 'prompt'";
       return false;
     }
-    job.raw_prompt_text = pr->sval;
-    return true;
+    if (pr->kind == JVal::String) {
+      if (pr->sval.empty()) {
+        err_out = "Empty 'prompt' string";
+        return false;
+      }
+      job.raw_prompt_text = pr->sval;
+      return true;
+    }
+    if (pr->kind == JVal::Array) {
+      if (pr->arr.empty()) {
+        err_out = "Empty 'prompt' array";
+        return false;
+      }
+      if (pr->arr[0].kind == JVal::Number) {
+        if (!parse_token_id_array(*pr, vocab_size, max_ctx, job.prompt_token_ids, err_out))
+          return false;
+        job.has_token_ids = true;
+        return true;
+      }
+      if (pr->arr.size() == 1u && pr->arr[0].kind == JVal::String) {
+        if (pr->arr[0].sval.empty()) {
+          err_out = "Empty 'prompt' string";
+          return false;
+        }
+        job.raw_prompt_text = pr->arr[0].sval;
+        return true;
+      }
+      if (pr->arr.size() == 1u && pr->arr[0].kind == JVal::Array) {
+        if (!parse_token_id_array(pr->arr[0], vocab_size, max_ctx, job.prompt_token_ids, err_out))
+          return false;
+        job.has_token_ids = true;
+        return true;
+      }
+      err_out = "Unsupported 'prompt' array (expected integer token IDs or batch size 1)";
+      return false;
+    }
+    err_out = "Field 'prompt' must be a string or integer token-ID array";
+    return false;
   }
 
   if (const auto* ms = root.get("messages"); ms && ms->kind == JVal::Array) {
-    for (const auto& item : ms->arr) {
-      if (item.kind != JVal::Object) continue;
-      ChatMessage cm;
-      if (const auto* r = item.get("role"); r && r->kind == JVal::String) cm.role = r->sval;
-      if (const auto* c = item.get("content")) {
-        if (c->kind == JVal::String) {
-          cm.content = c->sval;
-        } else if (c->kind == JVal::Array) {
-          for (const auto& part : c->arr) {
-            if (part.kind == JVal::String) {
-              cm.parts.push_back(ContentPart{ContentPart::Kind::Text, part.sval, {}});
-            } else if (part.kind == JVal::Object) {
-              const auto* pt = part.get("type");
-              const std::string ptype = (pt && pt->kind == JVal::String) ? pt->sval : "";
-              if (ptype == "image_url" || ptype == "image") {
-                std::string murl;
-                if (const auto* iu = part.get("image_url")) {
-                  if (iu->kind == JVal::String) murl = iu->sval;
-                  else if (iu->kind == JVal::Object) {
-                    if (const auto* u = iu->get("url"); u && u->kind == JVal::String) murl = u->sval;
-                  }
-                } else if (const auto* u = part.get("url"); u && u->kind == JVal::String) {
-                  murl = u->sval;
-                } else if (const auto* im = part.get("image"); im && im->kind == JVal::String) {
-                  murl = im->sval;
-                }
-                cm.parts.push_back(ContentPart{ContentPart::Kind::Image, {}, std::move(murl)});
-              } else if (ptype == "input_audio" || ptype == "audio_url" || ptype == "audio") {
-                std::string murl;
-                if (const auto* ia = part.get("input_audio")) {
-                  if (ia->kind == JVal::String) murl = ia->sval;
-                  else if (ia->kind == JVal::Object) {
-                    if (const auto* d = ia->get("data"); d && d->kind == JVal::String)
-                      murl = d->sval;
-                  }
-                } else if (const auto* au = part.get("audio_url")) {
-                  if (au->kind == JVal::String) murl = au->sval;
-                  else if (au->kind == JVal::Object) {
-                    if (const auto* u = au->get("url"); u && u->kind == JVal::String) murl = u->sval;
-                  }
-                } else if (const auto* d = part.get("data"); d && d->kind == JVal::String) {
-                  murl = d->sval;
-                }
-                cm.parts.push_back(ContentPart{ContentPart::Kind::Audio, {}, std::move(murl)});
-              } else if (const auto* t = part.get("text"); t && t->kind == JVal::String) {
-                cm.parts.push_back(ContentPart{ContentPart::Kind::Text, t->sval, {}});
-              }
-            }
-          }
-        }
-      }
-      if (const auto* rc = item.get("reasoning_content"); rc && rc->kind == JVal::String) {
-        cm.reasoning_content = rc->sval;
-      }
-      if (const auto* tcs = item.get("tool_calls"); tcs && tcs->kind == JVal::Array) {
-        for (const auto& tci : tcs->arr) {
-          if (tci.kind != JVal::Object) continue;
-          ToolCall tc;
-          if (const auto* id = tci.get("id"); id && id->kind == JVal::String) tc.id = id->sval;
-          const JVal* fn = tci.get("function");
-          if (!fn || fn->kind != JVal::Object) fn = &tci;
-          if (const auto* nm = fn->get("name"); nm && nm->kind == JVal::String) tc.name = nm->sval;
-          if (const auto* ar = fn->get("arguments")) {
-            tc.arguments_json = (ar->kind == JVal::String) ? ar->sval : ar->raw_slice;
-          }
-          if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
-        }
-      }
-      job.messages.push_back(std::move(cm));
-    }
+    parse_messages_array(*ms, job.messages);
   } else if (const auto* pr = root.get("prompt"); pr && pr->kind == JVal::String) {
     job.messages.push_back(ChatMessage{"user", pr->sval, {}, {}, {}, {}, {}});
   } else {
     err_out = "Missing 'messages' or 'prompt'";
     return false;
+  }
+
+  // Honor OpenAI `response_format` (`json_object` / `json_schema`) by passing the schema and
+  // raw-JSON formatting constraint into the system prompt (no Markdown code fences).
+  if (const auto* rf = root.get("response_format"); rf && rf->kind == JVal::Object) {
+    const auto* rft = rf->get("type");
+    if (rft && rft->kind == JVal::String &&
+        (rft->sval == "json_object" || rft->sval == "json_schema")) {
+      std::string rf_hint;
+      if (rft->sval == "json_schema") {
+        const auto* js = rf->get("json_schema");
+        const auto* sch = (js && js->kind == JVal::Object) ? js->get("schema") : nullptr;
+        rf_hint =
+            "Output ONLY raw valid JSON matching the required JSON schema. "
+            "Do NOT wrap the JSON in Markdown code fences (no ```json or ```) and output no "
+            "extra text.";
+        if (sch && !sch->raw_slice.empty()) {
+          rf_hint += "\nJSON Schema: ";
+          rf_hint += sch->raw_slice;
+        }
+      } else {
+        rf_hint =
+            "Output ONLY a single raw valid JSON object. "
+            "Do NOT wrap the JSON in Markdown code fences (no ```json or ```) and output no "
+            "extra text.";
+      }
+      if (!job.messages.empty() &&
+          (job.messages[0].role == "system" || job.messages[0].role == "developer")) {
+        if (!job.messages[0].content.empty()) job.messages[0].content += "\n\n";
+        job.messages[0].content += rf_hint;
+      } else {
+        job.messages.insert(job.messages.begin(),
+                            ChatMessage{"system", std::move(rf_hint), {}, {}, {}, {}, {}});
+      }
+    }
+  }
+
+  // Repeated identical tool-call loop guard: if the assistant has already emitted the exact
+  // same tool call N consecutive times in trailing history, suppress further tool calls for
+  // this turn so greedy decode breaks out cleanly instead of looping hundreds of times.
+  if (!warm_only && params.tool_choice_mode == inkling::ToolChoiceMode::Auto &&
+      !job.messages.empty()) {
+    static const std::uint32_t loop_limit = []() -> std::uint32_t {
+      const char* e = std::getenv("GLITTER_MINICPMO_TOOL_LOOP_LIMIT");
+      if (e && *e) return static_cast<std::uint32_t>(std::max(0, std::atoi(e)));
+      return 3u;
+    }();
+    if (loop_limit > 0u) {
+      const std::uint32_t consec = count_consecutive_repeated_tool_calls(job.messages);
+      if (consec >= loop_limit) {
+        params.tool_choice_mode = inkling::ToolChoiceMode::None;
+        std::fprintf(stderr,
+                     "[glitter-sparkomni] repeated identical tool call detected (%u consecutive); "
+                     "suppressing tool_calls for this turn\n",
+                     consec);
+      }
+    }
   }
 
   // Decode base64/file multimodal payloads right here on the HTTP thread in parallel!
@@ -1613,6 +2436,74 @@ void handle_connection(int fd, ServerState* st) {
     return;
   }
 
+  // Lock-free /tokenize endpoint (vLLM-compatible: prompt or messages -> token IDs)
+  if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
+    JVal root;
+    JParser jp{req.body.data(), req.body.data() + req.body.size()};
+    if (!jp.parse(root) || root.kind != JVal::Object) {
+      send_json_error(fd, 400, "Bad Request", "Invalid JSON payload");
+      return;
+    }
+    if (const auto* m = root.get("model")) {
+      if (m->kind != JVal::String) {
+        send_json_error(fd, 400, "Bad Request", "Field 'model' must be a string");
+        return;
+      }
+      if (!is_valid_model_id(m->sval, st->cfg.model_id)) {
+        send_json_error(fd, 404, "Not Found", "Model not found: " + m->sval);
+        return;
+      }
+    }
+    bool add_special = true;
+    if (const auto* as = root.get("add_special_tokens"); as && as->kind != JVal::Null) {
+      if (as->kind != JVal::Bool) {
+        send_json_error(fd, 400, "Bad Request", "Field 'add_special_tokens' must be a boolean");
+        return;
+      }
+      add_special = as->bval;
+    }
+    std::vector<std::uint32_t> tokens;
+    if (const auto* pr = root.get("prompt"); pr && pr->kind == JVal::String) {
+      tokens = st->engine->tokenizer().encode(pr->sval, add_special);
+    } else if (const auto* ms = root.get("messages"); ms && ms->kind == JVal::Array) {
+      std::vector<ChatMessage> msgs;
+      parse_messages_array(*ms, msgs);
+      std::vector<std::string> tools;
+      if (const auto* tv = root.get("tools"); tv && tv->kind == JVal::Array) {
+        for (const auto& t : tv->arr) {
+          if (t.kind == JVal::Object && !t.raw_slice.empty()) tools.push_back(t.raw_slice);
+        }
+      }
+      bool enable_th = false;
+      if (const auto* et = root.get("enable_thinking"); et && et->kind == JVal::Bool) {
+        enable_th = et->bval;
+      } else if (const auto* kw = root.get("chat_template_kwargs"); kw && kw->kind == JVal::Object) {
+        const JVal* e2 = kw->get("enable_thinking");
+        if (!e2) e2 = kw->get("thinking");
+        if (e2 && e2->kind == JVal::Bool) enable_th = e2->bval;
+      }
+      bool add_gen = true;
+      if (const auto* ag = root.get("add_generation_prompt"); ag && ag->kind == JVal::Bool) {
+        add_gen = ag->bval;
+      }
+      const auto segs = build_minicpmo_chat_segments(msgs, tools, enable_th, add_gen, false);
+      tokens = tokenize_minicpmo_segments(st->engine->tokenizer(), segs);
+    } else {
+      send_json_error(fd, 400, "Bad Request", "Expected string 'prompt' or array 'messages'");
+      return;
+    }
+    std::ostringstream oss;
+    oss << "{\"count\":" << tokens.size() << ",\"max_model_len\":" << st->engine->bank_max_ctx(0)
+        << ",\"tokens\":[";
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      if (i) oss << ",";
+      oss << tokens[i];
+    }
+    oss << "]}";
+    send_http(fd, 200, "OK", "application/json", oss.str());
+    return;
+  }
+
   if (req.method != "POST") {
     send_json_error(fd, 405, "Method Not Allowed", "Expected GET or POST");
     return;
@@ -1625,9 +2516,11 @@ void handle_connection(int fd, ServerState* st) {
     const bool warm = (req.path == "/v1/warm");
     auto job = std::make_shared<ChatJob>();
     job->fd = fd;
+    int parse_status = 400;
     std::string parse_err;
-    if (!parse_chat_job(raw, warm, req.body, *job, parse_err)) {
-      send_json_error(fd, 400, "Bad Request", parse_err);
+    if (!parse_chat_job(raw, warm, req.body, st->cfg, st->engine->config().vocab_size,
+                        st->engine->bank_max_ctx(0), *job, parse_status, parse_err)) {
+      send_json_error(fd, parse_status, http_reason_for(parse_status), parse_err);
       return;
     }
     if (!st->scheduler->submit_chat(job)) {

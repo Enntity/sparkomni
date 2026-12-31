@@ -118,6 +118,83 @@ def main() -> int:
     assert chunks > 0, "SSE stream yielded 0 chunks"
     print(f"[PASS] /v1/chat/completions (SSE): {chunks} chunks -> {''.join(streamed).strip()!r}")
 
+    # 3b. OpenAI/SMB API compatibility & controls checks (v0.4.1)
+    c404, _ = req_json(
+        f"{base}/v1/chat/completions",
+        {"model": "no-such-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4},
+        api_key=key,
+    )
+    assert c404 == 404, f"unknown model must return 404, got {c404}"
+
+    c_tok, tok_r = req_json(
+        f"{base}/tokenize",
+        {"model": "sparkomni", "prompt": "The capital of Italy is", "add_special_tokens": False},
+        api_key=key,
+    )
+    assert c_tok == 200 and tok_r.get("count", 0) > 0 and len(tok_r.get("tokens", [])) == tok_r["count"], f"/tokenize failed: {tok_r}"
+
+    c_cmp, cmp_r = req_json(
+        f"{base}/v1/completions",
+        {"model": "sparkomni", "prompt": tok_r["tokens"], "max_tokens": 1, "temperature": 0.0},
+        api_key=key,
+    )
+    assert c_cmp == 200 and cmp_r.get("object") == "text_completion" and "text" in cmp_r["choices"][0], f"/v1/completions failed: {cmp_r}"
+
+    c_echo, echo_r = req_json(
+        f"{base}/v1/completions",
+        {"model": "sparkomni", "prompt": "The capital of Italy is", "echo": True, "logprobs": 1, "max_tokens": 1, "temperature": 0.0},
+        api_key=key,
+    )
+    assert c_echo == 200 and echo_r["choices"][0].get("logprobs", {}).get("token_logprobs"), f"echo logprobs failed: {echo_r}"
+
+    c_plp, plp_r = req_json(
+        f"{base}/v1/completions",
+        {"model": "sparkomni", "prompt": "The capital of Italy is", "prompt_logprobs": 0, "max_tokens": 1, "temperature": 0.0},
+        api_key=key,
+    )
+    assert c_plp == 200 and plp_r["choices"][0].get("prompt_logprobs"), f"prompt_logprobs failed: {plp_r}"
+
+    c_lp, lp_r = req_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "sparkomni",
+            "messages": [{"role": "user", "content": "Output the word hello only."}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "logprobs": True,
+            "top_logprobs": 3,
+        },
+        api_key=key,
+    )
+    assert c_lp == 200 and lp_r["id"] != ch["id"] and lp_r["choices"][0].get("logprobs", {}).get("content"), f"chat logprobs failed: {lp_r}"
+
+    c_ie, ie_r = req_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "sparkomni",
+            "messages": [{"role": "user", "content": "Output the word hello only."}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "ignore_eos": True,
+        },
+        api_key=key,
+    )
+    assert c_ie == 200 and ie_r["usage"]["completion_tokens"] == 16 and ie_r["choices"][0]["finish_reason"] == "length", f"ignore_eos failed: {ie_r}"
+
+    c_re, re_r = req_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "sparkomni",
+            "messages": [{"role": "user", "content": "Compute 19 * 17. Reply with only the number."}],
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "reasoning_effort": "low",
+        },
+        api_key=key,
+    )
+    assert c_re == 200 and re_r["choices"][0]["message"].get("reasoning_content"), f"reasoning_effort failed: {re_r}"
+    print("[PASS] API compat (/tokenize, int completions, echo/prompt/chat logprobs, ignore_eos, reasoning_effort, 404 model, unique IDs)")
+
     # 4. Concurrent batched inference (B=4 simultaneous requests)
     max_conc = int(h.get("max_concurrent") or 1)
     if max_conc >= 2:

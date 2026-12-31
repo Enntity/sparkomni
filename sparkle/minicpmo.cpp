@@ -97,8 +97,74 @@ struct HostPinnedStepIo {
   std::uint32_t fuse_commit;
   std::uint32_t suppress_tok[MiniCpmoEngine::kMaxBanks];
   TopKEntry topk[MiniCpmoEngine::kMaxVerifyK * MiniCpmoEngine::kTopKCap];
+  ExactLogprobRow lp_rows[32];
+  std::uint32_t lp_targets[32];
 };
 #endif
+
+#if GLITTER_HAS_CUDA
+std::vector<std::uint32_t> augment_prefix_checkpoints(const std::vector<std::uint32_t>* base_ckpts,
+                                                      std::uint32_t total,
+                                                      bool skip_checkpoints) {
+  std::vector<std::uint32_t> out;
+  if (skip_checkpoints || total < 2u) return out;
+  if (base_ckpts) {
+    for (std::uint32_t cl : *base_ckpts) {
+      if (cl > 0u && cl < total) out.push_back(cl);
+    }
+  }
+  if (total >= 512u) {
+    const std::uint32_t near_end = (total - 32u) & ~255u;
+    if (near_end >= 256u && near_end < total - 1u) {
+      bool covered = false;
+      for (std::uint32_t cl : out) {
+        if (cl + 256u >= near_end && cl < total - 1u) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) out.push_back(near_end);
+    }
+  }
+  if (total >= 64u) {
+    out.push_back(total - 1u);
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::uint32_t get_copy_min_k() noexcept {
+  static const std::uint32_t k = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_COPY_MIN_K");
+    if (e && *e) return std::max<std::uint32_t>(2u, static_cast<std::uint32_t>(std::atoi(e)));
+    return 4u;
+  }();
+  return k;
+}
+#endif
+
+bool check_and_trim_stop_sequence(std::string& raw_output, std::size_t prev_len,
+                                  const std::vector<std::string>& stop_seqs,
+                                  std::string& piece_to_emit) {
+  if (stop_seqs.empty()) return false;
+  std::size_t best_pos = std::string::npos;
+  for (const auto& s : stop_seqs) {
+    if (s.empty()) continue;
+    const std::size_t search_from = (prev_len > s.size()) ? (prev_len - s.size()) : 0u;
+    const std::size_t pos = raw_output.find(s, search_from);
+    if (pos != std::string::npos && pos < best_pos) best_pos = pos;
+  }
+  if (best_pos == std::string::npos) return false;
+  raw_output.resize(best_pos);
+  if (best_pos <= prev_len) {
+    piece_to_emit.clear();
+  } else {
+    const std::size_t keep = best_pos - prev_len;
+    if (keep < piece_to_emit.size()) piece_to_emit.resize(keep);
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -239,15 +305,20 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
     const char* e = std::getenv(name);
     return (e && std::strcmp(e, val) == 0);
   };
-  // Default: Stratified Multipole Q2 FlashAttention-2 (SMQ2-8: exact Dense FP8 <= 16K prefill
-  // and <= 8K decode; Q2_g32 / K_mean4 + 8K exact/stratified-MC blocks across 256K).
-  // Set GLITTER_MINICPMO_FORCE_DENSE=1 (or _DENSE_PREFILL=1 / _DENSE_DECODE=1) for 100% Dense FP8.
-  const bool force_dense_all = env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1");
-  force_dense_prefill_ = force_dense_all || env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1");
-  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0")) force_dense_prefill_ = false;
-
-  force_dense_decode_ = force_dense_all || env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1");
-  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0")) force_dense_decode_ = false;
+  // Default: 100% Exact Dense FP8 FlashAttention-2 across full 262K context (lossless recall).
+  // Opt-in experimental SMQ2-8 acceleration: GLITTER_MINICPMO_SMQ2_ATTN=1 (or _SMQ2_PREFILL=1 /
+  // _SMQ2_DECODE=1 / _DENSE_PREFILL=0 / _DENSE_DECODE=0).
+  const bool opt_smq2_all = env_eq("GLITTER_MINICPMO_SMQ2_ATTN", "1");
+  force_dense_prefill_ = !(opt_smq2_all || env_eq("GLITTER_MINICPMO_SMQ2_PREFILL", "1") ||
+                           env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0"));
+  force_dense_decode_ = !(opt_smq2_all || env_eq("GLITTER_MINICPMO_SMQ2_DECODE", "1") ||
+                          env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0"));
+  if (env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1")) {
+    force_dense_prefill_ = true;
+    force_dense_decode_ = true;
+  }
+  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1")) force_dense_prefill_ = true;
+  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1")) force_dense_decode_ = true;
 
   // Stream the ENTIRE 256B-aligned `.glit` payload slab into ONE contiguous WeightArena region!
   const std::size_t payload_sz = gf.payload_bytes();
@@ -665,7 +736,8 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
         align256(static_cast<std::size_t>(bk.max_ctx) * cfg_.attn_kv_dim() * 2u);
     const std::size_t kv_slab_sz = kNumFullLayers * 2u * one_kv;
 
-    // Persistent per-bank FP8 KV shadow + Stratified Multipole Q2 (`SMQ2-8`: Q2_g32 + K_mean4)
+    // Persistent per-bank FP8 KV shadow (+ optional SMQ2-8 Q2_g32 / K_mean4 index only when SMQ2 is enabled)
+    const bool need_smq2_index = !use_bf16_attn_ && (!force_dense_prefill_ || !force_dense_decode_);
     const std::uint32_t max_ctx_pad64 = (bk.max_ctx + 63u) & ~63u;
     const std::uint32_t fp8_stride_blks = max_ctx_pad64 >> 2;
     const std::uint32_t blk4_stride = fp8_stride_blks;
@@ -673,10 +745,10 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
     const std::size_t one_k_fp8 = align256(nkv_sz * max_ctx_pad64 * 256u);
     const std::size_t one_v_fp8 = align256(nkv_sz * fp8_stride_blks * 256u * 4u);
     const std::size_t one_sc = align256(nkv_sz * max_ctx_pad64 * 4u);
-    const std::size_t one_k_q2 = align256(nkv_sz * max_ctx_pad64 * 16u * 4u);
-    const std::size_t one_k_q2_sc = align256(nkv_sz * max_ctx_pad64 * 8u);
-    const std::size_t one_k_m4 = align256(nkv_sz * blk4_stride * 256u);
-    const std::size_t one_k_m4_sc = align256(nkv_sz * blk4_stride * 4u);
+    const std::size_t one_k_q2 = need_smq2_index ? align256(nkv_sz * max_ctx_pad64 * 16u * 4u) : 0u;
+    const std::size_t one_k_q2_sc = need_smq2_index ? align256(nkv_sz * max_ctx_pad64 * 8u) : 0u;
+    const std::size_t one_k_m4 = need_smq2_index ? align256(nkv_sz * blk4_stride * 256u) : 0u;
+    const std::size_t one_k_m4_sc = need_smq2_index ? align256(nkv_sz * blk4_stride * 4u) : 0u;
     const std::size_t one_fp8_layer =
         one_k_fp8 + one_v_fp8 + 2u * one_sc + one_k_q2 + one_k_q2_sc + one_k_m4 + one_k_m4_sc;
     const std::size_t fp8_slab_sz = kNumFullLayers * one_fp8_layer;
@@ -704,10 +776,17 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
       fv.v_fp8 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_v_fp8;
       fv.k_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
       fv.v_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
-      fv.k_q2 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_k_q2;
-      fv.k_q2_sc = lp + lo; lo += one_k_q2_sc;
-      fv.k_mid_fp8 = lp + lo; lo += one_k_m4;
-      fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_k_m4_sc;
+      if (need_smq2_index) {
+        fv.k_q2 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_k_q2;
+        fv.k_q2_sc = lp + lo; lo += one_k_q2_sc;
+        fv.k_mid_fp8 = lp + lo; lo += one_k_m4;
+        fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_k_m4_sc;
+      } else {
+        fv.k_q2 = nullptr;
+        fv.k_q2_sc = nullptr;
+        fv.k_mid_fp8 = nullptr;
+        fv.k_mid_scale = nullptr;
+      }
       fv.fp8_stride_blks = fp8_stride_blks;
       fv.blk64_stride = blk4_stride;
     }
@@ -729,8 +808,8 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
     }
     cudaMemset(bk.d_gdn_slab, 0, gdn_state_per_bank);
 
-    // Pre-allocate prefix checkpoint GPU slots (~33.75 MiB each): 4 on primary bank 0, 1 per slot
-    const std::uint32_t n_ckpts = (b == 0) ? 4u : 1u;
+    // Pre-allocate prefix checkpoint GPU slots (~33.75 MiB each): 4 on primary bank 0, 2 per slot
+    const std::uint32_t n_ckpts = (b == 0) ? 4u : 2u;
     bk.checkpoints.resize(n_ckpts);
     for (auto& ck : bk.checkpoints) {
       if (cudaMalloc(&ck.d_gdn_snapshot, gdn_state_per_bank) != cudaSuccess) {
@@ -785,6 +864,9 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   sb += align256(kMaxVerifyK * cfg_.vocab_size * 2u);       // logits
   sb += align256(kMaxVerifyK * 256u * kTopKCap * sizeof(TopKEntry)); // topk_scratch
   sb += align256(kMaxVerifyK * kTopKCap * sizeof(TopKEntry));        // topk_out
+  sb += align256(32u * sizeof(ExactLogprobRow));            // logprob_rows
+  sb += align256(32u * sizeof(std::uint32_t));              // logprob_targets
+  sb += align256(H * 2u);                                   // prev_norm_row
 
   if (cudaMalloc(&d_scratch_slab_, sb) != cudaSuccess ||
       cudaMallocHost(&h_pinned_io_, sizeof(HostPinnedStepIo)) != cudaSuccess) {
@@ -868,6 +950,9 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   d_topk_scratch_ =
       static_cast<TopKEntry*>(as(kMaxVerifyK * 256u * kTopKCap * sizeof(TopKEntry)));
   d_topk_out_ = static_cast<TopKEntry*>(as(kMaxVerifyK * kTopKCap * sizeof(TopKEntry)));
+  d_logprob_rows_ = static_cast<ExactLogprobRow*>(as(32u * sizeof(ExactLogprobRow)));
+  d_logprob_targets_ = static_cast<std::uint32_t*>(as(32u * sizeof(std::uint32_t)));
+  d_prev_norm_row_ = as(H * 2u);
   return true;
 #endif
 }
@@ -886,8 +971,10 @@ void MiniCpmoEngine::reset_cache(void* stream, int bank) {
     bk.fp8_valid_len = 0u;
     bk.pending_gdn_commit = 0u;
     bk.cached_tokens.clear();
+    bk.cache_salt.clear();
     for (auto& ck : bk.checkpoints) {
       ck.tokens.clear();
+      ck.cache_salt.clear();
       ck.rope_pos = 0u;
       ck.last_used = 0u;
     }
@@ -924,7 +1011,8 @@ void MiniCpmoEngine::save_prefix_checkpoint(int bank, void* stream) {
   std::size_t best = 0;
   std::uint64_t oldest = UINT64_MAX;
   for (std::size_t i = 0; i < bk.checkpoints.size(); ++i) {
-    if (bk.checkpoints[i].tokens == bk.cached_tokens) {
+    if (bk.checkpoints[i].tokens == bk.cached_tokens &&
+        bk.checkpoints[i].cache_salt == bk.cache_salt) {
       bk.checkpoints[i].last_used = ++bk.ckpt_clock;
       return;
     }
@@ -939,6 +1027,7 @@ void MiniCpmoEngine::save_prefix_checkpoint(int bank, void* stream) {
   }
   auto& ck = bk.checkpoints[best];
   ck.tokens = bk.cached_tokens;
+  ck.cache_salt = bk.cache_salt;
   ck.rope_pos = bk.rope_pos;
   ck.last_used = ++bk.ckpt_clock;
 #if GLITTER_HAS_CUDA
@@ -948,25 +1037,43 @@ void MiniCpmoEngine::save_prefix_checkpoint(int bank, void* stream) {
 }
 
 void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::uint32_t>& prompt_ids,
+                                             std::string_view cache_salt, bool skip_cache,
                                              void* stream) {
   auto& bk = banks_[bank];
   flush_pending_gdn_commit(bank, stream);
 
+  if (skip_cache) {
+    bk.seq_len = 0u;
+    bk.rope_pos = 0u;
+    bk.fp8_valid_len = 0u;
+    bk.cached_tokens.clear();
+    bk.cache_salt = std::string(cache_salt);
+#if GLITTER_HAS_CUDA
+    cudaMemsetAsync(bk.d_gdn_slab, 0, bk.gdn_state_bytes, static_cast<cudaStream_t>(stream));
+#endif
+    dspark_.reset_bank(bank);
+    return;
+  }
+
   // Need at least 1 trailing token to prefill so we get logits at the end of prompt.
   const std::size_t max_match = (prompt_ids.size() > 1u) ? (prompt_ids.size() - 1u) : 0u;
 
-  auto is_exact_prefix = [&](const std::vector<std::uint32_t>& cand) -> bool {
+  auto is_exact_prefix = [&](const std::vector<std::uint32_t>& cand,
+                             std::string_view cand_salt) -> bool {
+    if (cand_salt != cache_salt) return false;
     if (cand.empty() || cand.size() > max_match) return false;
     return std::equal(cand.begin(), cand.end(), prompt_ids.begin());
   };
 
   // 1. Live cache exact prefix? Zero-copy instant hit (0.00 ms)!
-  std::size_t best_len = is_exact_prefix(bk.cached_tokens) ? bk.cached_tokens.size() : 0u;
+  std::size_t best_len =
+      is_exact_prefix(bk.cached_tokens, bk.cache_salt) ? bk.cached_tokens.size() : 0u;
   int best_ckpt = -1;
 
   // 2. Any saved checkpoint with a strictly longer exact prefix?
   for (std::size_t i = 0; i < bk.checkpoints.size(); ++i) {
-    if (is_exact_prefix(bk.checkpoints[i].tokens) && bk.checkpoints[i].tokens.size() > best_len) {
+    if (is_exact_prefix(bk.checkpoints[i].tokens, bk.checkpoints[i].cache_salt) &&
+        bk.checkpoints[i].tokens.size() > best_len) {
       best_len = bk.checkpoints[i].tokens.size();
       best_ckpt = static_cast<int>(i);
     }
@@ -976,6 +1083,7 @@ void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::ui
     auto& ck = bk.checkpoints[best_ckpt];
     ck.last_used = ++bk.ckpt_clock;
     bk.cached_tokens = ck.tokens;
+    bk.cache_salt = ck.cache_salt;
     bk.seq_len = static_cast<std::uint32_t>(ck.tokens.size());
     bk.rope_pos = ck.rope_pos;
     bk.fp8_valid_len = std::min(bk.fp8_valid_len, bk.seq_len);
@@ -989,24 +1097,25 @@ void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::ui
     bk.rope_pos = 0u;
     bk.fp8_valid_len = 0u;
     bk.cached_tokens.clear();
+    bk.cache_salt = std::string(cache_salt);
 #if GLITTER_HAS_CUDA
     cudaMemsetAsync(bk.d_gdn_slab, 0, bk.gdn_state_bytes, static_cast<cudaStream_t>(stream));
 #endif
     dspark_.reset_bank(bank);
   } else {
+    bk.cache_salt = std::string(cache_salt);
     dspark_.rewind_bank(bank, bk.seq_len);
   }
 }
 
-bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& ids,
-                                   std::uint32_t start_idx, std::uint32_t count,
-                                   std::uint32_t chunk_sz, bool need_last_logits,
-                                   bool feed_dspark_ctx, const CanvasPos3D* canvas_pos,
-                                   const void* mm_feats_bf16,
-                                   const std::vector<std::int32_t>* h_mm_map, void* stream,
-                                   const std::function<void()>& yield_cb,
-                                   const std::function<bool()>& cancel_cb,
-                                   std::string* err_out) {
+bool MiniCpmoEngine::prefill_range(
+    int bank, const std::vector<std::uint32_t>& ids, std::uint32_t start_idx, std::uint32_t count,
+    std::uint32_t chunk_sz, bool need_last_logits, bool feed_dspark_ctx,
+    const CanvasPos3D* canvas_pos, const void* mm_feats_bf16,
+    const std::vector<std::int32_t>* h_mm_map, void* stream, const std::function<void()>& yield_cb,
+    const std::function<bool()>& cancel_cb, std::string* err_out, bool force_dense_override,
+    std::vector<TokenLogprob>* prompt_lps_out, std::uint32_t prompt_top_k, bool* has_prev_norm,
+    std::vector<std::uint16_t>* prev_norm_bf16, float* last_lse_out) {
   if (count == 0u) return true;
 #if !GLITTER_HAS_CUDA
   (void)bank;
@@ -1021,6 +1130,12 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
   (void)stream;
   (void)yield_cb;
   (void)cancel_cb;
+  (void)force_dense_override;
+  (void)prompt_lps_out;
+  (void)prompt_top_k;
+  (void)has_prev_norm;
+  (void)prev_norm_bf16;
+  (void)last_lse_out;
   if (err_out) *err_out = "MiniCpmoEngine prefill requires CUDA";
   return false;
 #else
@@ -1038,13 +1153,31 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
       (total_end > MiniCpmoDsparkDrafter::kRingCap)
           ? (total_end - MiniCpmoDsparkDrafter::kRingCap)
           : 0u;
+  // Exact Dense FP8 attention over the final `dense_tail` prompt tokens of any >16K sequence
+  // so long-context queries / lookup keys attend losslessly across the full KV cache (~0.5% cost).
+  static const std::uint32_t dense_tail_toks = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_DENSE_TAIL");
+    if (e && *e) return static_cast<std::uint32_t>(std::max(0, std::atoi(e)));
+    return 512u;
+  }();
+  const std::uint32_t dense_tail_start =
+      (total_end > 16384u && dense_tail_toks > 0u)
+          ? (total_end - std::min(total_end, dense_tail_toks))
+          : total_end;
   std::uint32_t done = 0u;
 
   while (done < count) {
     if (cancel_cb && cancel_cb()) return true;
-    const std::uint32_t n = std::min(c_lim, count - done);
+    const std::uint32_t abs_pos = start_idx + done;
+    std::uint32_t n = std::min(c_lim, count - done);
+    if (!force_dense_prefill_ && !force_dense_override && prompt_lps_out == nullptr &&
+        !use_bf16_attn_ && abs_pos < dense_tail_start && abs_pos + n > dense_tail_start) {
+      n = dense_tail_start - abs_pos;
+    }
     const std::uint32_t pos0 = bk.seq_len;
     const bool is_last_chunk = (done + n == count);
+    const bool chunk_force_dense = force_dense_prefill_ || force_dense_override ||
+                                   (prompt_lps_out != nullptr) || (abs_pos >= dense_tail_start);
     const bool capture_dspark_chunk =
         feed_dspark_ctx && dspark_.loaded() && (pos0 + n > dspark_win_start);
 
@@ -1077,6 +1210,23 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
 
     const bool use_w4a4_dense = (cfg_.dense_is_nvfp4 && n > 32u);
     const bool use_w4a4_moe = (n > 64u);
+    // Fast 48-SM Split-K path for short 1D tails (e.g. n=1 exact-prompt warm replay at 262K!)
+    const bool use_splitk_tail =
+        !use_bf16_attn_ && (n <= kMaxVerifyK) && (pos0 >= 256u) && (d_pt == nullptr);
+    if (use_splitk_tail) {
+      if (bk.fp8_valid_len < pos0) {
+        for (std::uint32_t fi = 0u; fi < kNumFullLayers; ++fi) {
+          launch_attn_sync_fp8_kv(bk.d_k_cache[fi], bk.d_v_cache[fi], bk.fp8_layers[fi],
+                                  bk.fp8_valid_len, pos0, cfg_.num_key_value_heads, stream);
+        }
+        bk.fp8_valid_len = pos0;
+      }
+      auto* hp_tail = static_cast<HostPinnedStepIo*>(h_pinned_io_);
+      hp_tail->step_pos[0] = pos0;
+      hp_tail->step_pos[1] = bk.rope_pos;
+      cudaMemcpyAsync(d_step_pos_, hp_tail->step_pos, 2u * sizeof(std::uint32_t),
+                      cudaMemcpyHostToDevice, s);
+    }
 
     static const bool pf_prof = []() {
       const char* e = std::getenv("GLITTER_MINICPMO_PREFILL_PROFILE");
@@ -1272,15 +1422,34 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
           }
         });
         pmark(pt_attn_prep, [&]() {
-          launch_attn_qkv_norm_mrope_cache(
-              d_proj_big_, lw.attn_q_norm, lw.attn_k_norm, d_pt, d_ph, d_pw, pos0, nullptr,
-              use_qfp8 ? nullptr : d_z_or_q_, zero_copy_gate ? nullptr : d_gdn_raw_or_gate_,
-              bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], n, cfg_.num_attention_heads,
-              cfg_.num_key_value_heads, cfg_.attn_head_dim, cfg_.attn_rotary_dim, cfg_.rope_theta,
-              cfg_.rms_norm_eps, stream, nullptr, q_fp8_ptr, q_sc_ptr);
+          if (use_splitk_tail) {
+            const AttnFp8BankLayerView* fp8_opt =
+                (bk.fp8_layers[lw.full_idx].k_fp8 != nullptr) ? &bk.fp8_layers[lw.full_idx]
+                                                              : nullptr;
+            launch_attn_qkv_norm_mrope_cache(
+                d_proj_big_, lw.attn_q_norm, lw.attn_k_norm, nullptr, nullptr, nullptr, 0u,
+                d_step_pos_, d_z_or_q_, d_gdn_raw_or_gate_, bk.d_k_cache[lw.full_idx],
+                bk.d_v_cache[lw.full_idx], n, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                cfg_.attn_head_dim, cfg_.attn_rotary_dim, cfg_.rope_theta, cfg_.rms_norm_eps,
+                stream, fp8_opt);
+          } else {
+            launch_attn_qkv_norm_mrope_cache(
+                d_proj_big_, lw.attn_q_norm, lw.attn_k_norm, d_pt, d_ph, d_pw, pos0, nullptr,
+                use_qfp8 ? nullptr : d_z_or_q_, zero_copy_gate ? nullptr : d_gdn_raw_or_gate_,
+                bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], n, cfg_.num_attention_heads,
+                cfg_.num_key_value_heads, cfg_.attn_head_dim, cfg_.attn_rotary_dim,
+                cfg_.rope_theta, cfg_.rms_norm_eps, stream, nullptr, q_fp8_ptr, q_sc_ptr);
+          }
         });
         pmark(pt_attn_op, [&]() {
-          if (use_fp8_fa2) {
+          if (use_splitk_tail && bk.fp8_layers[lw.full_idx].k_fp8 != nullptr) {
+            launch_attn_decode_gqa8_fp8_splitk(
+                d_z_or_q_, bk.fp8_layers[lw.full_idx], d_gdn_raw_or_gate_, d_attn_o_raw_,
+                d_split_o_, d_split_ml_, d_decode_blk_scores_, d_decode_head_max_,
+                d_attn_blk_lists_, d_attn_blk_counts_, d_attn_blk_mc_weight_, kMaxSparseSelBlks, n,
+                d_step_pos_, cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
+                kMaxAttnSplits, chunk_force_dense, stream);
+          } else if (use_fp8_fa2) {
             const void* gate_ptr =
                 zero_copy_gate
                     ? static_cast<const void*>(static_cast<const std::uint8_t*>(d_proj_big_) +
@@ -1298,7 +1467,7 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
                 bk.fp8_layers[lw.full_idx], bk.fp8_valid_len, d_attn_blk_lists_, d_attn_blk_counts_,
                 d_attn_blk_mc_weight_, kMaxSparseSelBlks, d_proj_big_, n, pos0,
                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
-                force_dense_prefill_, stream, g_tok_st, g_hd_st, q_fp8_ptr, q_sc_ptr);
+                chunk_force_dense, stream, g_tok_st, g_hd_st, q_fp8_ptr, q_sc_ptr);
           } else {
             launch_attn_prefill_bf16_tc(
                 d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], d_gdn_raw_or_gate_,
@@ -1491,23 +1660,151 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
       if (!dspark_.append_context(bank, taps_ptr, keep, pos0 + skip, stream, err_out)) return false;
     }
 
-    if (is_last_chunk && need_last_logits) {
+    if (prompt_lps_out != nullptr) {
+      auto* hp = static_cast<HostPinnedStepIo*>(h_pinned_io_);
+      if (pos0 == 0u && prompt_lps_out->empty()) {
+        prompt_lps_out->push_back(TokenLogprob{ids[0], false, 0.0f, 1u, {}});
+      }
+      launch_rms_norm_offset(d_hidden_, final_norm_, d_normed_, n, cfg_.hidden_size,
+                             cfg_.rms_norm_eps, stream);
+
+      const std::uint32_t V = cfg_.vocab_size;
+      const std::uint32_t H = cfg_.hidden_size;
+      const bool want_topk = (prompt_top_k > 0u);
+      const bool proj_fits_32 = (static_cast<std::size_t>(cfg_.prefill_chunk) * 12288u >=
+                                 32u * static_cast<std::size_t>(V));
+      const std::uint32_t B_max = want_topk ? kMaxVerifyK : (proj_fits_32 ? 32u : kMaxVerifyK);
+      void* lp_logits_buf = (B_max > kMaxVerifyK) ? d_proj_big_ : d_logits_;
+
+      auto score_batch = [&](const void* normed_ptr, const std::uint32_t* tgt_ids,
+                             std::uint32_t B) {
+        if (B == 0u) return;
+        std::memcpy(hp->lp_targets, tgt_ids, B * sizeof(std::uint32_t));
+        cudaMemcpyAsync(d_logprob_targets_, hp->lp_targets, B * sizeof(std::uint32_t),
+                        cudaMemcpyHostToDevice, s);
+        if (cfg_.lm_head_is_fp8) {
+          launch_fp8_linear(normed_ptr, static_cast<const std::uint8_t*>(lm_head_w_),
+                            lm_head_row_scales_, lp_logits_buf, B, V, H, stream);
+        } else {
+          launch_bf16_linear(normed_ptr, lm_head_w_, lp_logits_buf, B, V, H, stream);
+        }
+        launch_exact_logprobs_bf16(lp_logits_buf, d_logprob_targets_, d_logprob_rows_, B, V,
+                                   stream);
+        if (want_topk) {
+          hp->suppress_tok[0] = 0xFFFFFFFFu;
+          cudaMemcpyAsync(d_suppress_tok_, &hp->suppress_tok[0], 4u, cudaMemcpyHostToDevice, s);
+          launch_gpu_topk_multi_devsuppress(lp_logits_buf, d_topk_scratch_, d_topk_out_, B, V,
+                                            kTopKCap, d_suppress_tok_, stream, false);
+          cudaMemcpyAsync(hp->topk, d_topk_out_, B * kTopKCap * sizeof(TopKEntry),
+                          cudaMemcpyDeviceToHost, s);
+        }
+        cudaMemcpyAsync(hp->lp_rows, d_logprob_rows_, B * sizeof(ExactLogprobRow),
+                        cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        for (std::uint32_t r = 0u; r < B; ++r) {
+          TokenLogprob tlp;
+          tlp.token_id = tgt_ids[r];
+          tlp.has_logprob = true;
+          tlp.logprob = hp->lp_rows[r].target_logprob;
+          tlp.rank = hp->lp_rows[r].target_rank;
+          if (want_topk) {
+            const std::uint32_t lim = std::min<std::uint32_t>(prompt_top_k, kTopKCap);
+            const TopKEntry* row = hp->topk + static_cast<std::size_t>(r) * kTopKCap;
+            tlp.top_logprobs.reserve(lim);
+            for (std::uint32_t k = 0u; k < lim; ++k) {
+              if (row[k].idx < V) {
+                tlp.top_logprobs.emplace_back(row[k].idx,
+                                              std::min(0.0f, row[k].val - hp->lp_rows[r].lse));
+              }
+            }
+          }
+          prompt_lps_out->push_back(std::move(tlp));
+        }
+      };
+
+      // Score chunk-boundary token using the previous chunk's saved final normed hidden state.
+      if (has_prev_norm != nullptr && *has_prev_norm && prev_norm_bf16 != nullptr &&
+          prev_norm_bf16->size() == H) {
+        cudaMemcpyAsync(d_prev_norm_row_, prev_norm_bf16->data(),
+                        static_cast<std::size_t>(H) * 2u, cudaMemcpyHostToDevice, s);
+        const std::uint32_t boundary_tgt = ids[abs_pos];
+        score_batch(d_prev_norm_row_, &boundary_tgt, 1u);
+      }
+
+      // Score all internal pairs `(j -> j+1)` within this chunk in O(1)-VRAM micro-batches.
+      for (std::uint32_t j0 = 0u; j0 + 1u < n; j0 += B_max) {
+        const std::uint32_t B = std::min<std::uint32_t>(B_max, (n - 1u) - j0);
+        const void* norm_ptr = static_cast<const std::uint8_t*>(d_normed_) +
+                               static_cast<std::size_t>(j0) * H * 2u;
+        score_batch(norm_ptr, ids.data() + abs_pos + j0 + 1u, B);
+      }
+
+      const void* last_norm = static_cast<const std::uint8_t*>(d_normed_) +
+                              static_cast<std::size_t>(n - 1u) * H * 2u;
+      if (has_prev_norm != nullptr && prev_norm_bf16 != nullptr) {
+        prev_norm_bf16->resize(H);
+        cudaMemcpyAsync(prev_norm_bf16->data(), last_norm, static_cast<std::size_t>(H) * 2u,
+                        cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        *has_prev_norm = true;
+      }
+
+      if (is_last_chunk && need_last_logits) {
+        if (cfg_.lm_head_is_fp8) {
+          launch_fp8_linear(last_norm, static_cast<const std::uint8_t*>(lm_head_w_),
+                            lm_head_row_scales_, d_logits_, 1u, V, H, stream);
+        } else {
+          launch_bf16_linear(last_norm, lm_head_w_, d_logits_, 1u, V, H, stream);
+        }
+        hp->suppress_tok[0] = 0xFFFFFFFFu;
+        cudaMemcpyAsync(d_suppress_tok_, &hp->suppress_tok[0], 4u, cudaMemcpyHostToDevice, s);
+        launch_gpu_topk_multi_devsuppress(d_logits_, d_topk_scratch_, d_topk_out_, 1u, V, kTopKCap,
+                                          d_suppress_tok_, stream);
+        cudaMemcpyAsync(hp->topk, d_topk_out_, kTopKCap * sizeof(TopKEntry), cudaMemcpyDeviceToHost,
+                        s);
+        if (last_lse_out != nullptr) {
+          launch_exact_logprobs_bf16(d_logits_, nullptr, d_logprob_rows_, 1u, V, stream);
+          cudaMemcpyAsync(hp->lp_rows, d_logprob_rows_, sizeof(ExactLogprobRow),
+                          cudaMemcpyDeviceToHost, s);
+        }
+        cudaStreamSynchronize(s);
+        if (last_lse_out != nullptr) *last_lse_out = hp->lp_rows[0].lse;
+      }
+    } else if (is_last_chunk && need_last_logits) {
       const void* last_h = static_cast<const std::uint8_t*>(d_hidden_) +
                            static_cast<std::size_t>(n - 1u) * cfg_.hidden_size * 2u;
       launch_rms_norm_offset(last_h, final_norm_, d_normed_, 1u, cfg_.hidden_size,
                              cfg_.rms_norm_eps, stream);
-      launch_lm_head_q2_exact(d_normed_, d_q2_codes_, d_q2_scales_, lm_head_w_,
-                              lm_head_row_scales_, cfg_.lm_head_is_fp8, d_logits_, d_q2_row_max_,
-                              d_q2_cand_count_, d_q2_cand_ids_, 1u, cfg_.vocab_size,
-                              cfg_.hidden_size, cfg_.vocab_size, stream);
       auto* hp = static_cast<HostPinnedStepIo*>(h_pinned_io_);
+      if (last_lse_out != nullptr) {
+        if (cfg_.lm_head_is_fp8) {
+          launch_fp8_linear(d_normed_, static_cast<const std::uint8_t*>(lm_head_w_),
+                            lm_head_row_scales_, d_logits_, 1u, cfg_.vocab_size, cfg_.hidden_size,
+                            stream);
+        } else {
+          launch_bf16_linear(d_normed_, lm_head_w_, d_logits_, 1u, cfg_.vocab_size,
+                             cfg_.hidden_size, stream);
+        }
+      } else {
+        launch_lm_head_q2_exact(d_normed_, d_q2_codes_, d_q2_scales_, lm_head_w_,
+                                lm_head_row_scales_, cfg_.lm_head_is_fp8, d_logits_, d_q2_row_max_,
+                                d_q2_cand_count_, d_q2_cand_ids_, 1u, cfg_.vocab_size,
+                                cfg_.hidden_size, cfg_.vocab_size, stream);
+      }
       hp->suppress_tok[0] = 0xFFFFFFFFu;
       cudaMemcpyAsync(d_suppress_tok_, &hp->suppress_tok[0], 4u, cudaMemcpyHostToDevice, s);
       launch_gpu_topk_multi_devsuppress(d_logits_, d_topk_scratch_, d_topk_out_, 1u,
                                         cfg_.vocab_size, kTopKCap, d_suppress_tok_, stream);
       cudaMemcpyAsync(hp->topk, d_topk_out_, kTopKCap * sizeof(TopKEntry), cudaMemcpyDeviceToHost,
                       s);
+      if (last_lse_out != nullptr) {
+        launch_exact_logprobs_bf16(d_logits_, nullptr, d_logprob_rows_, 1u, cfg_.vocab_size,
+                                   stream);
+        cudaMemcpyAsync(hp->lp_rows, d_logprob_rows_, sizeof(ExactLogprobRow),
+                        cudaMemcpyDeviceToHost, s);
+      }
       cudaStreamSynchronize(s);
+      if (last_lse_out != nullptr) *last_lse_out = hp->lp_rows[0].lse;
     }
 
     bk.seq_len += n;
@@ -1538,12 +1835,13 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
 }
 
 void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool is_verify,
-                                                void* stream) {
+                                                void* stream, bool exact_full_logits) {
 #if !GLITTER_HAS_CUDA
   (void)bank;
   (void)K;
   (void)is_verify;
   (void)stream;
+  (void)exact_full_logits;
 #else
   auto& bk = banks_[bank];
   launch_embed_gather(d_tok_ids_, embed_tokens_, d_hidden_, K, cfg_.hidden_size, cfg_.vocab_size,
@@ -1735,18 +2033,32 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
   }
 
   prof_mark(t_lm, [&]() {
-    launch_lm_head_q2_exact(d_normed_, d_q2_codes_, d_q2_scales_, lm_head_w_, lm_head_row_scales_,
-                            cfg_.lm_head_is_fp8, d_logits_, d_q2_row_max_, d_q2_cand_count_,
-                            d_q2_cand_ids_, K, cfg_.vocab_size, cfg_.hidden_size, cfg_.vocab_size,
-                            stream, is_verify ? d_suppress_tok_ : nullptr, false);
+    if (exact_full_logits) {
+      if (cfg_.lm_head_is_fp8) {
+        launch_fp8_linear(d_normed_, static_cast<const std::uint8_t*>(lm_head_w_),
+                          lm_head_row_scales_, d_logits_, K, cfg_.vocab_size, cfg_.hidden_size,
+                          stream);
+      } else {
+        launch_bf16_linear(d_normed_, lm_head_w_, d_logits_, K, cfg_.vocab_size, cfg_.hidden_size,
+                           stream);
+      }
+    } else {
+      launch_lm_head_q2_exact(d_normed_, d_q2_codes_, d_q2_scales_, lm_head_w_, lm_head_row_scales_,
+                              cfg_.lm_head_is_fp8, d_logits_, d_q2_row_max_, d_q2_cand_count_,
+                              d_q2_cand_ids_, K, cfg_.vocab_size, cfg_.hidden_size, cfg_.vocab_size,
+                              stream, is_verify ? d_suppress_tok_ : nullptr, false);
+    }
   });
   prof_mark(t_topk, [&]() {
-    if (is_verify) {
+    if (is_verify && !exact_full_logits) {
       launch_lm_head_q2_cand_topk(d_logits_, d_q2_cand_count_, d_q2_cand_ids_, d_topk_out_, K,
                                   cfg_.vocab_size, kTopKCap, d_suppress_tok_, stream, false);
     } else {
       launch_gpu_topk_multi_devsuppress(d_logits_, d_topk_scratch_, d_topk_out_, K, cfg_.vocab_size,
                                         kTopKCap, d_suppress_tok_, stream);
+    }
+    if (exact_full_logits) {
+      launch_exact_logprobs_bf16(d_logits_, nullptr, d_logprob_rows_, K, cfg_.vocab_size, stream);
     }
   });
   if (do_prof) {
@@ -1770,7 +2082,8 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
 bool MiniCpmoEngine::run_decode_or_verify_step(int bank, const std::uint32_t* tokens,
                                                std::uint32_t K, bool is_verify,
                                                std::uint32_t suppress_tok, void* stream,
-                                               std::string* err_out) {
+                                               std::string* err_out, bool exact_logprob,
+                                               float* lse_out) {
 #if !GLITTER_HAS_CUDA
   (void)bank;
   (void)tokens;
@@ -1778,6 +2091,8 @@ bool MiniCpmoEngine::run_decode_or_verify_step(int bank, const std::uint32_t* to
   (void)is_verify;
   (void)suppress_tok;
   (void)stream;
+  (void)exact_logprob;
+  (void)lse_out;
   if (err_out) *err_out = "CUDA disabled";
   return false;
 #else
@@ -1812,21 +2127,21 @@ bool MiniCpmoEngine::run_decode_or_verify_step(int bank, const std::uint32_t* to
 
   // Graph slot: slot 1 = serial K=1 decode; slots 2..16 = verify K=2..16
   const std::uint32_t gslot = is_verify ? K : 1u;
-  if (allow_cuda_graphs_ && !bk.decode_graph_failed[gslot]) {
+  if (!exact_logprob && allow_cuda_graphs_ && !bk.decode_graph_failed[gslot]) {
     if (bk.decode_graphs[gslot]) {
       if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(bk.decode_graphs[gslot]), s) !=
           cudaSuccess) {
         (void)cudaGetLastError();
         bk.decode_graph_failed[gslot] = true;
-        emit_decode_or_verify_step(bank, K, is_verify, stream);
+        emit_decode_or_verify_step(bank, K, is_verify, stream, false);
       }
     } else if (bk.decode_warmup[gslot] < 1u) {
       ++bk.decode_warmup[gslot];
-      emit_decode_or_verify_step(bank, K, is_verify, stream);
+      emit_decode_or_verify_step(bank, K, is_verify, stream, false);
     } else {
       cudaGraph_t graph = nullptr;
       if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
-        emit_decode_or_verify_step(bank, K, is_verify, stream);
+        emit_decode_or_verify_step(bank, K, is_verify, stream, false);
         if (cudaStreamEndCapture(s, &graph) == cudaSuccess && graph != nullptr) {
           cudaGraphExec_t exec = nullptr;
           if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
@@ -1836,26 +2151,31 @@ bool MiniCpmoEngine::run_decode_or_verify_step(int bank, const std::uint32_t* to
           } else {
             cudaGraphDestroy(graph);
             bk.decode_graph_failed[gslot] = true;
-            emit_decode_or_verify_step(bank, K, is_verify, stream);
+            emit_decode_or_verify_step(bank, K, is_verify, stream, false);
           }
         } else {
           (void)cudaGetLastError();
           bk.decode_graph_failed[gslot] = true;
-          emit_decode_or_verify_step(bank, K, is_verify, stream);
+          emit_decode_or_verify_step(bank, K, is_verify, stream, false);
         }
       } else {
         (void)cudaGetLastError();
         bk.decode_graph_failed[gslot] = true;
-        emit_decode_or_verify_step(bank, K, is_verify, stream);
+        emit_decode_or_verify_step(bank, K, is_verify, stream, false);
       }
     }
   } else {
-    emit_decode_or_verify_step(bank, K, is_verify, stream);
+    emit_decode_or_verify_step(bank, K, is_verify, stream, exact_logprob);
   }
 
   cudaMemcpyAsync(hp->topk, d_topk_out_, K * kTopKCap * sizeof(TopKEntry), cudaMemcpyDeviceToHost,
                   s);
+  if (exact_logprob) {
+    cudaMemcpyAsync(hp->lp_rows, d_logprob_rows_, K * sizeof(ExactLogprobRow),
+                    cudaMemcpyDeviceToHost, s);
+  }
   cudaStreamSynchronize(s);
+  if (exact_logprob && lse_out != nullptr) *lse_out = hp->lp_rows[0].lse;
   if (is_verify) bk.pending_gdn_commit = 0u;
   return true;
 #endif
@@ -2027,6 +2347,52 @@ bool MiniCpmoEngine::run_batched_decode_step(const int* banks, const std::uint32
 #endif
 }
 
+TokenLogprob MiniCpmoEngine::build_token_logprob(std::uint32_t tok_id, float lse,
+                                                 const TopKEntry* row_topk,
+                                                 std::uint32_t top_k_count, void* stream) const {
+  TokenLogprob lp;
+  lp.token_id = tok_id;
+  lp.has_logprob = true;
+  lp.rank = 1u;
+  bool found = false;
+  for (std::uint32_t i = 0u; i < kTopKCap; ++i) {
+    if (row_topk[i].idx >= cfg_.vocab_size) continue;
+    if (row_topk[i].idx == tok_id) {
+      lp.logprob = std::min(0.0f, row_topk[i].val - lse);
+      lp.rank = i + 1u;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+#if GLITTER_HAS_CUDA
+    if (d_logits_ != nullptr && tok_id < cfg_.vocab_size) {
+      std::uint16_t raw_bf16 = 0u;
+      auto s = static_cast<cudaStream_t>(stream);
+      cudaMemcpyAsync(&raw_bf16,
+                      static_cast<const std::uint8_t*>(d_logits_) +
+                          static_cast<std::size_t>(tok_id) * 2u,
+                      2u, cudaMemcpyDeviceToHost, s);
+      cudaStreamSynchronize(s);
+      float val = 0.0f;
+      const std::uint32_t u = static_cast<std::uint32_t>(raw_bf16) << 16;
+      std::memcpy(&val, &u, 4);
+      lp.logprob = std::min(0.0f, val - lse);
+    }
+#else
+    (void)stream;
+#endif
+  }
+  const std::uint32_t lim = std::min<std::uint32_t>(top_k_count, kTopKCap);
+  lp.top_logprobs.reserve(lim);
+  for (std::uint32_t i = 0u; i < lim; ++i) {
+    if (row_topk[i].idx < cfg_.vocab_size) {
+      lp.top_logprobs.emplace_back(row_topk[i].idx, std::min(0.0f, row_topk[i].val - lse));
+    }
+  }
+  return lp;
+}
+
 std::uint32_t MiniCpmoEngine::sample_from_topk(const TopKEntry* row_topk,
                                                const GenerateParams& params,
                                                const std::vector<std::uint32_t>& gen_history,
@@ -2035,10 +2401,13 @@ std::uint32_t MiniCpmoEngine::sample_from_topk(const TopKEntry* row_topk,
                                                std::uint64_t& rng_state) const {
   std::vector<std::pair<float, std::uint32_t>> cands;
   cands.reserve(kTopKCap);
+  const bool suppress_stop_for_min =
+      (!params.ignore_eos && params.min_tokens > 0u && gen_history.size() < params.min_tokens);
   for (std::uint32_t i = 0u; i < kTopKCap; ++i) {
     float v = row_topk[i].val;
     const std::uint32_t id = row_topk[i].idx;
     if (id >= cfg_.vocab_size) continue;
+    if (suppress_stop_for_min && tok_.is_stop_id(id)) continue;
     auto lb = params.logit_bias.find(id);
     if (lb != params.logit_bias.end()) v += lb->second;
     if (params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f ||
@@ -2418,44 +2787,53 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
   auto& bk = banks_[bank];
   const auto t_prefill0 = std::chrono::steady_clock::now();
 
-  try_restore_best_prefix(bank, prompt_ids, stream);
+  try_restore_best_prefix(bank, prompt_ids, params.cache_salt, params.return_prompt_logprobs,
+                          stream);
   out.cached_tokens = bk.seq_len;
 
   const std::uint32_t chunk_sz =
       (params.prefill_chunk_override > 0u) ? params.prefill_chunk_override : cfg_.prefill_chunk;
 
-  // Prefill up to checkpoint boundaries first so checkpoints save cleanly at exact offsets
   std::uint32_t cur = bk.seq_len;
   const std::uint32_t total = static_cast<std::uint32_t>(prompt_ids.size());
-  const bool want_dspark_ctx = dspark_.loaded() && !params.disable_dspark && params.max_tokens > 1u;
-  if (ckpt_lens != nullptr) {
-    for (std::uint32_t cl : *ckpt_lens) {
-      if (cl > cur && cl < total) {
-        if (!prefill_range(bank, prompt_ids, cur, cl - cur, chunk_sz, false, want_dspark_ctx,
-                           canvas_pos, mm_feats_bf16, mm_map, stream, params.on_quantum_yield,
-                           params.should_cancel, err_out))
-          return false;
-        if (params.should_cancel && params.should_cancel()) {
-          out.finish_reason = "interrupted";
-          return true;
-        }
-        save_prefix_checkpoint(bank, stream);
-        cur = cl;
+  const bool want_dspark_ctx = dspark_.loaded() && !params.disable_dspark &&
+                               !params.return_logprobs && params.max_tokens > 1u;
+  const auto eff_ckpts =
+      augment_prefix_checkpoints(ckpt_lens, total, params.return_prompt_logprobs);
+
+  bool has_prev_norm = false;
+  std::vector<std::uint16_t> prev_norm_bf16;
+  float last_lse = 0.0f;
+  if (params.return_prompt_logprobs) out.prompt_logprobs.reserve(total);
+
+  for (std::uint32_t cl : eff_ckpts) {
+    if (cl > cur && cl < total) {
+      if (!prefill_range(bank, prompt_ids, cur, cl - cur, chunk_sz, false, want_dspark_ctx,
+                         canvas_pos, mm_feats_bf16, mm_map, stream, params.on_quantum_yield,
+                         params.should_cancel, err_out, params.return_prompt_logprobs,
+                         params.return_prompt_logprobs ? &out.prompt_logprobs : nullptr,
+                         params.prompt_top_logprobs, &has_prev_norm, &prev_norm_bf16, nullptr))
+        return false;
+      if (params.should_cancel && params.should_cancel()) {
+        out.finish_reason = "interrupted";
+        return true;
       }
+      save_prefix_checkpoint(bank, stream);
+      cur = cl;
     }
   }
   if (cur < total) {
     if (!prefill_range(bank, prompt_ids, cur, total - cur, chunk_sz, params.max_tokens > 0u,
                        want_dspark_ctx, canvas_pos, mm_feats_bf16, mm_map, stream,
-                       params.on_quantum_yield, params.should_cancel, err_out))
+                       params.on_quantum_yield, params.should_cancel, err_out,
+                       params.return_prompt_logprobs,
+                       params.return_prompt_logprobs ? &out.prompt_logprobs : nullptr,
+                       params.prompt_top_logprobs, &has_prev_norm, &prev_norm_bf16,
+                       params.return_logprobs ? &last_lse : nullptr))
       return false;
     if (params.should_cancel && params.should_cancel()) {
       out.finish_reason = "interrupted";
       return true;
-    }
-    // Save prompt-end checkpoint for long prompts (0.14 ms D2D copy -> instant warm hit on follow-ups!)
-    if (total >= 1024u && !bk.checkpoints.empty()) {
-      save_prefix_checkpoint(bank, stream);
     }
   }
   out.prefill_ms = elapsed_ms(t_prefill0);
@@ -2470,33 +2848,52 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
   auto* hp = static_cast<HostPinnedStepIo*>(h_pinned_io_);
   std::uint64_t rng = (params.seed != 0u) ? params.seed : 0x9E3779B97F4A7C15ull;
 
-  MiniCpmoToolChoiceState tc_state(params.tool_choice_mode, params.forced_tool_name, tok_,
-                                   start_in_thinking, params.skip_thinking);
-  bool in_thinking = start_in_thinking;
+  const bool eff_start_thinking = !params.raw_completion && start_in_thinking;
+  MiniCpmoToolChoiceState tc_state(
+      params.raw_completion ? inkling::ToolChoiceMode::Auto : params.tool_choice_mode,
+      params.forced_tool_name, tok_, eff_start_thinking, params.skip_thinking);
+  bool in_thinking = eff_start_thinking;
   std::uint32_t think_toks = 0u;
   bool hit_stop = false;
   bool cancelled = false;
 
   copy_drafter_.reset(prompt_ids);
 
-  auto emit_token = [&](std::uint32_t tok_id) -> bool {
+  auto emit_token = [&](std::uint32_t tok_id, const TokenLogprob* lp) -> bool {
     out.generated_ids.push_back(tok_id);
     copy_drafter_.push(tok_id);
-    if (in_thinking) {
+    if (params.return_logprobs && lp != nullptr) {
+      out.token_logprobs.push_back(*lp);
+    }
+    if (!params.raw_completion && in_thinking) {
       ++think_toks;
       if (tok_id == tok_.think_close_id()) {
         in_thinking = false;
         tc_state.on_thinking_closed();
       }
     }
-    if (tok_.is_stop_id(tok_id)) {
+    if (!params.ignore_eos && tok_.is_stop_id(tok_id)) {
       hit_stop = true;
       return false;
     }
-    const std::string piece = tok_.decode_token(tok_id, false);
+    std::string piece = tok_.decode_token(tok_id, false);
+    const std::size_t prev_len = out.raw_output.size();
     out.raw_output += piece;
-    if (params.on_token && !params.on_token(tok_id, piece)) {
-      cancelled = true;
+    const bool matched_stop =
+        check_and_trim_stop_sequence(out.raw_output, prev_len, params.stop_sequences, piece);
+    if (!piece.empty() || !matched_stop) {
+      if (params.on_token_lp) {
+        if (!params.on_token_lp(tok_id, piece, lp)) {
+          cancelled = true;
+          return false;
+        }
+      } else if (params.on_token && !params.on_token(tok_id, piece)) {
+        cancelled = true;
+        return false;
+      }
+    }
+    if (matched_stop) {
+      hit_stop = true;
       return false;
     }
     return out.generated_ids.size() < params.max_tokens;
@@ -2508,14 +2905,21 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     next_tok = sample_from_topk(hp->topk, params, out.generated_ids, &tc_state, in_thinking, rng);
     next_tok = tc_state.intercept_sampled_token(next_tok, in_thinking);
   }
-  bool keep_going = emit_token(next_tok);
+  TokenLogprob lp0;
+  const TokenLogprob* lp0_ptr = nullptr;
+  if (params.return_logprobs) {
+    lp0 = build_token_logprob(next_tok, last_lse, hp->topk, params.top_logprobs, stream);
+    lp0_ptr = &lp0;
+  }
+  bool keep_going = emit_token(next_tok, lp0_ptr);
 
   // Use DSpark-15 speculative decoding when enabled, greedy (temp <= 0.01), and no active forced seq
   const bool can_spec =
-      dspark_.loaded() && !params.disable_dspark && params.temperature <= 0.01f &&
+      dspark_.loaded() && !params.disable_dspark && !params.return_logprobs &&
+      params.stop_sequences.empty() && params.temperature <= 0.01f &&
       params.logit_bias.empty() && params.repetition_penalty == 1.0f &&
       params.presence_penalty == 0.0f && params.frequency_penalty == 0.0f &&
-      params.tool_choice_mode == inkling::ToolChoiceMode::Auto;
+      (params.raw_completion || params.tool_choice_mode == inkling::ToolChoiceMode::Auto);
 
   MiniCpmoDsparkDrafter::Q2LmHeadView q2_view{d_q2_codes_, d_q2_scales_, d_q2_row_max_,
                                               d_q2_cand_count_, d_q2_cand_ids_};
@@ -2529,25 +2933,29 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     }
     if (params.on_quantum_yield) params.on_quantum_yield();
 
-    const std::uint32_t rem_budget = params.max_tokens - static_cast<std::uint32_t>(out.generated_ids.size());
+    const std::uint32_t rem_budget =
+        params.max_tokens - static_cast<std::uint32_t>(out.generated_ids.size());
     const std::uint32_t rem_ctx = bk.max_ctx - bk.seq_len;
-    const std::uint32_t max_k =
-        std::min({MiniCpmoDsparkDrafter::kBlockSize, rem_budget + 1u, rem_ctx});
+    std::uint32_t max_k =
+        std::min({MiniCpmoDsparkDrafter::kVerifyBlockSize, rem_budget + 1u, rem_ctx});
+    if (in_thinking && params.thinking_token_budget > 0u) {
+      const std::uint32_t rem_th = (think_toks < params.thinking_token_budget)
+                                       ? (params.thinking_token_budget - think_toks)
+                                       : 1u;
+      max_k = std::min(max_k, rem_th);
+    }
+    const bool min_tok_blocking =
+        (!params.ignore_eos && params.min_tokens > 0u && out.generated_ids.size() < params.min_tokens);
 
-    if (can_spec && max_k >= 3u && !(in_thinking && params.thinking_token_budget > 0u)) {
-      std::uint32_t block[MiniCpmoDsparkDrafter::kBlockSize]{};
-      float conf[MiniCpmoDsparkDrafter::kBlockSize]{};
+    if (can_spec && !min_tok_blocking && max_k >= 3u) {
+      std::uint32_t block[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
+      float conf[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
       std::uint32_t verify_k = 0u;
       bool used_copy = false;
 
       // 1. Try zero-GPU-cost Dual-SAM Copy Drafter first!
       const std::uint32_t copy_k = copy_drafter_.propose(next_tok, max_k, block);
-      static const std::uint32_t copy_min_k = []() -> std::uint32_t {
-        const char* e = std::getenv("GLITTER_MINICPMO_COPY_MIN_K");
-        if (e && *e) return std::max<std::uint32_t>(2u, static_cast<std::uint32_t>(std::atoi(e)));
-        return 4u;
-      }();
-      if (copy_k >= copy_min_k) {
+      if (copy_k >= get_copy_min_k()) {
         verify_k = copy_k;
         used_copy = true;
         ++out.copy_steps;
@@ -2603,20 +3011,25 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
       verify_k_sum += verify_k;
 
       for (std::uint32_t j = 0u; j < accepted_drafts && keep_going; ++j) {
-        keep_going = emit_token(block[1u + j]);
+        keep_going = emit_token(block[1u + j], nullptr);
       }
       if (keep_going) {
         next_tok = bonus_tok;
-        keep_going = emit_token(next_tok);
+        keep_going = emit_token(next_tok, nullptr);
       }
       continue;
     }
 
-    // ── Serial K=1 CUDA-graphed decode step ──
-    const std::uint32_t supp = tc_state.step_suppress_token(in_thinking);
-    if (!run_decode_or_verify_step(bank, &next_tok, 1u, false, supp, stream, err_out)) return false;
+    // ── Serial K=1 CUDA-graphed (or exact-logprob) decode step ──
+    std::uint32_t supp = tc_state.step_suppress_token(in_thinking);
+    if (supp == 0xFFFFFFFFu && min_tok_blocking) supp = tok_.im_end_id();
+    float step_lse = 0.0f;
+    if (!run_decode_or_verify_step(bank, &next_tok, 1u, false, supp, stream, err_out,
+                                   params.return_logprobs,
+                                   params.return_logprobs ? &step_lse : nullptr))
+      return false;
 
-    if (dspark_.loaded() && !params.disable_dspark) {
+    if (dspark_.loaded() && !params.disable_dspark && !params.return_logprobs) {
       if (!dspark_.append_context(bank, d_dspark_taps_, 1u, bk.seq_len, stream, err_out))
         return false;
     }
@@ -2626,7 +3039,7 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     bk.cached_tokens.push_back(next_tok);
 
     std::uint32_t forced = 0u;
-    if (in_thinking && params.thinking_token_budget > 0u &&
+    if (!params.raw_completion && in_thinking && params.thinking_token_budget > 0u &&
         think_toks >= params.thinking_token_budget) {
       next_tok = tok_.think_close_id();
     } else if (tc_state.next_forced_token(forced)) {
@@ -2635,7 +3048,13 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
       next_tok = sample_from_topk(hp->topk, params, out.generated_ids, &tc_state, in_thinking, rng);
       next_tok = tc_state.intercept_sampled_token(next_tok, in_thinking);
     }
-    keep_going = emit_token(next_tok);
+    TokenLogprob step_lp;
+    const TokenLogprob* step_lp_ptr = nullptr;
+    if (params.return_logprobs) {
+      step_lp = build_token_logprob(next_tok, step_lse, hp->topk, params.top_logprobs, stream);
+      step_lp_ptr = &step_lp;
+    }
+    keep_going = emit_token(next_tok, step_lp_ptr);
   }
 
   flush_pending_gdn_commit(bank, stream);
@@ -2652,15 +3071,27 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
         static_cast<double>(verify_k_sum) / static_cast<double>(out.spec_steps);
   }
 
-  parse_minicpmo_turn(out.raw_output, start_in_thinking, out.thinking, out.content, out.tool_calls);
-  if (cancelled) {
-    out.finish_reason = "interrupted";
-  } else if (!out.tool_calls.empty()) {
-    out.finish_reason = "tool_calls";
-  } else if (hit_stop) {
-    out.finish_reason = "stop";
+  if (params.raw_completion) {
+    out.thinking.clear();
+    out.tool_calls.clear();
+    out.content = out.raw_output;
+    if (cancelled) out.finish_reason = "interrupted";
+    else if (hit_stop) out.finish_reason = "stop";
+    else out.finish_reason = "length";
   } else {
-    out.finish_reason = "length";
+    parse_minicpmo_turn(out.raw_output, start_in_thinking, out.thinking, out.content,
+                        out.tool_calls,
+                        params.tool_schema_jsons.empty() ? nullptr : &params.tool_schema_jsons,
+                        params.request_id);
+    if (cancelled) {
+      out.finish_reason = "interrupted";
+    } else if (!out.tool_calls.empty()) {
+      out.finish_reason = "tool_calls";
+    } else if (hit_stop) {
+      out.finish_reason = "stop";
+    } else {
+      out.finish_reason = "length";
+    }
   }
   return true;
 #endif
@@ -2672,17 +3103,20 @@ std::uint32_t MiniCpmoEngine::bank_max_ctx(int bank) const noexcept {
 }
 
 std::size_t MiniCpmoEngine::bank_prefix_match_len(
-    int bank, const std::vector<std::uint32_t>& prompt_ids) const noexcept {
+    int bank, const std::vector<std::uint32_t>& prompt_ids,
+    std::string_view cache_salt) const noexcept {
   if (bank < 0 || bank >= num_banks_ || prompt_ids.size() <= 1u) return 0u;
   const auto& bk = banks_[bank];
   const std::size_t max_match = prompt_ids.size() - 1u;
-  auto is_exact = [&](const std::vector<std::uint32_t>& cand) -> bool {
+  auto is_exact = [&](const std::vector<std::uint32_t>& cand,
+                      std::string_view cand_salt) -> bool {
+    if (cand_salt != cache_salt) return false;
     if (cand.empty() || cand.size() > max_match) return false;
     return std::equal(cand.begin(), cand.end(), prompt_ids.begin());
   };
-  std::size_t best = is_exact(bk.cached_tokens) ? bk.cached_tokens.size() : 0u;
+  std::size_t best = is_exact(bk.cached_tokens, bk.cache_salt) ? bk.cached_tokens.size() : 0u;
   for (const auto& ck : bk.checkpoints) {
-    if (is_exact(ck.tokens) && ck.tokens.size() > best) best = ck.tokens.size();
+    if (is_exact(ck.tokens, ck.cache_salt) && ck.tokens.size() > best) best = ck.tokens.size();
   }
   return best;
 }
@@ -2709,13 +3143,34 @@ bool MiniCpmoEngine::decode_chat_media(const std::vector<ChatMessage>& messages,
 }
 
 bool MiniCpmoEngine::prepare_raw_prompt(std::string_view prompt, PreparedPrompt& prep_out,
-                                        std::string* err_out) const {
+                                        std::string* err_out, bool add_special_tokens) const {
   prep_out = PreparedPrompt{};
-  prep_out.prompt_ids = tok_.encode(prompt, true);
+  prep_out.prompt_ids = tok_.encode(prompt, add_special_tokens);
   if (prep_out.prompt_ids.empty()) {
     if (err_out) *err_out = "MiniCPM-o prompt produced empty tokens";
     return false;
   }
+  return true;
+}
+
+bool MiniCpmoEngine::prepare_token_ids_prompt(const std::vector<std::uint32_t>& ids,
+                                              PreparedPrompt& prep_out,
+                                              std::string* err_out) const {
+  prep_out = PreparedPrompt{};
+  if (ids.empty()) {
+    if (err_out) *err_out = "MiniCPM-o token-ID prompt is empty";
+    return false;
+  }
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    if (ids[i] >= cfg_.vocab_size) {
+      if (err_out) {
+        *err_out = "Token ID " + std::to_string(ids[i]) + " at index " + std::to_string(i) +
+                   " exceeds vocab_size (" + std::to_string(cfg_.vocab_size) + ")";
+      }
+      return false;
+    }
+  }
+  prep_out.prompt_ids = ids;
   return true;
 }
 
@@ -2938,24 +3393,42 @@ bool MiniCpmoEngine::prepare_chat_prompt(const std::vector<ChatMessage>& message
 #endif
 }
 
-bool MiniCpmoEngine::emit_active_token(ActiveGenState& st, std::uint32_t tok_id) {
+bool MiniCpmoEngine::emit_active_token(ActiveGenState& st, std::uint32_t tok_id,
+                                       const TokenLogprob* lp) {
   st.out.generated_ids.push_back(tok_id);
   st.copy_drafter.push(tok_id);
-  if (st.in_thinking) {
+  if (st.params.return_logprobs && lp != nullptr) {
+    st.out.token_logprobs.push_back(*lp);
+  }
+  if (!st.params.raw_completion && st.in_thinking) {
     ++st.think_toks;
     if (tok_id == tok_.think_close_id()) {
       st.in_thinking = false;
       if (st.tc_state) st.tc_state->on_thinking_closed();
     }
   }
-  if (tok_.is_stop_id(tok_id)) {
+  if (!st.params.ignore_eos && tok_.is_stop_id(tok_id)) {
     st.hit_stop = true;
     return false;
   }
-  const std::string piece = tok_.decode_token(tok_id, false);
+  std::string piece = tok_.decode_token(tok_id, false);
+  const std::size_t prev_len = st.out.raw_output.size();
   st.out.raw_output += piece;
-  if (st.params.on_token && !st.params.on_token(tok_id, piece)) {
-    st.cancelled = true;
+  const bool matched_stop =
+      check_and_trim_stop_sequence(st.out.raw_output, prev_len, st.params.stop_sequences, piece);
+  if (!piece.empty() || !matched_stop) {
+    if (st.params.on_token_lp) {
+      if (!st.params.on_token_lp(tok_id, piece, lp)) {
+        st.cancelled = true;
+        return false;
+      }
+    } else if (st.params.on_token && !st.params.on_token(tok_id, piece)) {
+      st.cancelled = true;
+      return false;
+    }
+  }
+  if (matched_stop) {
+    st.hit_stop = true;
     return false;
   }
   return st.out.generated_ids.size() < st.params.max_tokens;
@@ -2999,6 +3472,13 @@ bool MiniCpmoEngine::begin_active_gen(int bank, PreparedPrompt&& prep, const Gen
   st.out.vision_ms = st.prep.vision_ms;
   st.out.audio_ms = st.prep.audio_ms;
   st.t_prefill0 = std::chrono::steady_clock::now();
+  st.has_prev_chunk_norm = false;
+  st.prev_chunk_last_norm_bf16.clear();
+  st.last_lse = 0.0f;
+
+  if (st.params.return_prompt_logprobs) {
+    st.out.prompt_logprobs.reserve(st.prep.prompt_ids.size());
+  }
 
   if (!st.prep.mm_feats_host_bf16.empty()) {
     if (cudaMalloc(&st.d_mm_feats, st.prep.mm_feats_host_bf16.size()) != cudaSuccess) {
@@ -3010,15 +3490,20 @@ bool MiniCpmoEngine::begin_active_gen(int bank, PreparedPrompt&& prep, const Gen
                     static_cast<cudaStream_t>(stream));
   }
 
-  try_restore_best_prefix(bank, st.prep.prompt_ids, stream);
+  try_restore_best_prefix(bank, st.prep.prompt_ids, st.params.cache_salt,
+                          st.params.return_prompt_logprobs, stream);
   st.out.cached_tokens = bk.seq_len;
   st.prefill_cur = bk.seq_len;
+  const std::uint32_t total = static_cast<std::uint32_t>(st.prep.prompt_ids.size());
+  st.prep.ckpt_lens =
+      augment_prefix_checkpoints(&st.prep.ckpt_lens, total, st.params.return_prompt_logprobs);
   st.next_ckpt_idx = 0u;
   while (st.next_ckpt_idx < st.prep.ckpt_lens.size() &&
          st.prep.ckpt_lens[st.next_ckpt_idx] <= st.prefill_cur) {
     ++st.next_ckpt_idx;
   }
-  st.want_dspark_ctx = dspark_.loaded() && !st.params.disable_dspark && st.params.max_tokens > 1u;
+  st.want_dspark_ctx = dspark_.loaded() && !st.params.disable_dspark &&
+                       !st.params.return_logprobs && st.params.max_tokens > 1u;
   return true;
 #endif
 }
@@ -3058,7 +3543,11 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
                        eff_chunk, is_final && st.params.max_tokens > 0u, st.want_dspark_ctx,
                        st.prep.has_canvas_pos ? &st.prep.canvas_pos : nullptr, st.d_mm_feats,
                        st.prep.mm_map.empty() ? nullptr : &st.prep.mm_map, stream, nullptr,
-                       st.params.should_cancel, err_out))
+                       st.params.should_cancel, err_out, st.params.return_prompt_logprobs,
+                       st.params.return_prompt_logprobs ? &st.out.prompt_logprobs : nullptr,
+                       st.params.prompt_top_logprobs, &st.has_prev_chunk_norm,
+                       &st.prev_chunk_last_norm_bf16,
+                       (is_final && st.params.return_logprobs) ? &st.last_lse : nullptr))
       return false;
     if (st.params.should_cancel && st.params.should_cancel()) {
       st.cancelled = true;
@@ -3078,9 +3567,8 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
     cudaFree(st.d_mm_feats);
     st.d_mm_feats = nullptr;
   }
-  if (total >= 1024u && !bk.checkpoints.empty()) {
-    save_prefix_checkpoint(st.bank, stream);
-  }
+  st.prev_chunk_last_norm_bf16.clear();
+  st.prev_chunk_last_norm_bf16.shrink_to_fit();
   st.out.prefill_ms = elapsed_ms(st.t_prefill0);
 
   if (st.params.max_tokens == 0u) {
@@ -3090,16 +3578,19 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
 
   st.t_dec0 = std::chrono::steady_clock::now();
   st.rng = (st.params.seed != 0u) ? st.params.seed : 0x9E3779B97F4A7C15ull;
+  const bool eff_start_thinking = !st.params.raw_completion && st.prep.start_in_thinking;
   st.tc_state = std::make_unique<MiniCpmoToolChoiceState>(
-      st.params.tool_choice_mode, st.params.forced_tool_name, tok_, st.prep.start_in_thinking,
-      st.params.skip_thinking);
-  st.in_thinking = st.prep.start_in_thinking;
+      st.params.raw_completion ? inkling::ToolChoiceMode::Auto : st.params.tool_choice_mode,
+      st.params.forced_tool_name, tok_, eff_start_thinking, st.params.skip_thinking);
+  st.in_thinking = eff_start_thinking;
   st.think_toks = 0u;
   st.copy_drafter.reset(st.prep.prompt_ids);
-  st.can_spec = dspark_.loaded() && !st.params.disable_dspark && st.params.temperature <= 0.01f &&
+  st.can_spec = dspark_.loaded() && !st.params.disable_dspark && !st.params.return_logprobs &&
+                st.params.stop_sequences.empty() && st.params.temperature <= 0.01f &&
                 st.params.logit_bias.empty() && st.params.repetition_penalty == 1.0f &&
                 st.params.presence_penalty == 0.0f && st.params.frequency_penalty == 0.0f &&
-                st.params.tool_choice_mode == inkling::ToolChoiceMode::Auto;
+                (st.params.raw_completion ||
+                 st.params.tool_choice_mode == inkling::ToolChoiceMode::Auto);
 
   auto* hp = static_cast<HostPinnedStepIo*>(h_pinned_io_);
   std::uint32_t tok0 = 0u;
@@ -3109,7 +3600,13 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
     tok0 = st.tc_state->intercept_sampled_token(tok0, st.in_thinking);
   }
   st.next_tok = tok0;
-  const bool keep = emit_active_token(st, st.next_tok);
+  TokenLogprob lp0;
+  const TokenLogprob* lp0_ptr = nullptr;
+  if (st.params.return_logprobs) {
+    lp0 = build_token_logprob(tok0, st.last_lse, hp->topk, st.params.top_logprobs, stream);
+    lp0_ptr = &lp0;
+  }
+  const bool keep = emit_active_token(st, st.next_tok, lp0_ptr);
   if (!keep || bk.seq_len + 1u >= bk.max_ctx) {
     st.phase = ActiveGenState::Phase::Done;
   } else {
@@ -3142,17 +3639,26 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
   const std::uint32_t rem_budget =
       st.params.max_tokens - static_cast<std::uint32_t>(st.out.generated_ids.size());
   const std::uint32_t rem_ctx = bk.max_ctx - bk.seq_len;
-  const std::uint32_t max_k =
-      std::min({MiniCpmoDsparkDrafter::kBlockSize, rem_budget + 1u, rem_ctx});
+  std::uint32_t max_k =
+      std::min({MiniCpmoDsparkDrafter::kVerifyBlockSize, rem_budget + 1u, rem_ctx});
+  if (st.in_thinking && st.params.thinking_token_budget > 0u) {
+    const std::uint32_t rem_th = (st.think_toks < st.params.thinking_token_budget)
+                                     ? (st.params.thinking_token_budget - st.think_toks)
+                                     : 1u;
+    max_k = std::min(max_k, rem_th);
+  }
+  const bool min_tok_blocking =
+      (!st.params.ignore_eos && st.params.min_tokens > 0u &&
+       st.out.generated_ids.size() < st.params.min_tokens);
 
-  if (st.can_spec && max_k >= 3u && !(st.in_thinking && st.params.thinking_token_budget > 0u)) {
-    std::uint32_t block[MiniCpmoDsparkDrafter::kBlockSize]{};
-    float conf[MiniCpmoDsparkDrafter::kBlockSize]{};
+  if (st.can_spec && !min_tok_blocking && max_k >= 3u) {
+    std::uint32_t block[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
+    float conf[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
     std::uint32_t verify_k = 0u;
     bool used_copy = false;
 
     const std::uint32_t copy_k = st.copy_drafter.propose(st.next_tok, max_k, block);
-    if (copy_k >= 4u) {
+    if (copy_k >= get_copy_min_k()) {
       verify_k = copy_k;
       used_copy = true;
       ++st.out.copy_steps;
@@ -3206,21 +3712,25 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
 
     bool keep = true;
     for (std::uint32_t j = 0u; j < accepted_drafts && keep; ++j) {
-      keep = emit_active_token(st, block[1u + j]);
+      keep = emit_active_token(st, block[1u + j], nullptr);
     }
     if (keep) {
       st.next_tok = bonus_tok;
-      keep = emit_active_token(st, st.next_tok);
+      keep = emit_active_token(st, st.next_tok, nullptr);
     }
     if (!keep || bk.seq_len + 1u >= bk.max_ctx) st.phase = ActiveGenState::Phase::Done;
     return true;
   }
 
-  // Serial CUDA-graphed K=1 decode step
-  const std::uint32_t supp = st.tc_state->step_suppress_token(st.in_thinking);
-  if (!run_decode_or_verify_step(st.bank, &st.next_tok, 1u, false, supp, stream, err_out))
+  // Serial CUDA-graphed (or exact-logprob) K=1 decode step
+  std::uint32_t supp = st.tc_state->step_suppress_token(st.in_thinking);
+  if (supp == 0xFFFFFFFFu && min_tok_blocking) supp = tok_.im_end_id();
+  float step_lse = 0.0f;
+  if (!run_decode_or_verify_step(st.bank, &st.next_tok, 1u, false, supp, stream, err_out,
+                                 st.params.return_logprobs,
+                                 st.params.return_logprobs ? &step_lse : nullptr))
     return false;
-  if (dspark_.loaded() && !st.params.disable_dspark) {
+  if (dspark_.loaded() && !st.params.disable_dspark && !st.params.return_logprobs) {
     if (!dspark_.append_context(st.bank, d_dspark_taps_, 1u, bk.seq_len, stream, err_out))
       return false;
   }
@@ -3230,7 +3740,7 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
   bk.cached_tokens.push_back(st.next_tok);
 
   std::uint32_t forced = 0u;
-  if (st.in_thinking && st.params.thinking_token_budget > 0u &&
+  if (!st.params.raw_completion && st.in_thinking && st.params.thinking_token_budget > 0u &&
       st.think_toks >= st.params.thinking_token_budget) {
     st.next_tok = tok_.think_close_id();
   } else if (st.tc_state->next_forced_token(forced)) {
@@ -3240,7 +3750,13 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
                                    st.in_thinking, st.rng);
     st.next_tok = st.tc_state->intercept_sampled_token(st.next_tok, st.in_thinking);
   }
-  const bool keep = emit_active_token(st, st.next_tok);
+  TokenLogprob step_lp;
+  const TokenLogprob* step_lp_ptr = nullptr;
+  if (st.params.return_logprobs) {
+    step_lp = build_token_logprob(st.next_tok, step_lse, hp->topk, st.params.top_logprobs, stream);
+    step_lp_ptr = &step_lp;
+  }
+  const bool keep = emit_active_token(st, st.next_tok, step_lp_ptr);
   if (!keep || bk.seq_len + 1u >= bk.max_ctx) st.phase = ActiveGenState::Phase::Done;
   return true;
 #endif
@@ -3269,7 +3785,13 @@ bool MiniCpmoEngine::step_active_decode_batched(ActiveGenState** batch, std::uin
     auto* st = batch[r];
     banks[r] = st->bank;
     toks[r] = st->next_tok;
-    supps[r] = st->tc_state ? st->tc_state->step_suppress_token(st->in_thinking) : 0xFFFFFFFFu;
+    std::uint32_t s_id =
+        st->tc_state ? st->tc_state->step_suppress_token(st->in_thinking) : 0xFFFFFFFFu;
+    if (s_id == 0xFFFFFFFFu && !st->params.ignore_eos && st->params.min_tokens > 0u &&
+        st->out.generated_ids.size() < st->params.min_tokens) {
+      s_id = tok_.im_end_id();
+    }
+    supps[r] = s_id;
   }
 
   if (!run_batched_decode_step(banks, toks, supps, B, stream, err_out)) return false;
@@ -3291,7 +3813,7 @@ bool MiniCpmoEngine::step_active_decode_batched(ActiveGenState** batch, std::uin
 
     const TopKEntry* row_topk = hp->topk + static_cast<std::size_t>(r) * kTopKCap;
     std::uint32_t forced = 0u;
-    if (st->in_thinking && st->params.thinking_token_budget > 0u &&
+    if (!st->params.raw_completion && st->in_thinking && st->params.thinking_token_budget > 0u &&
         st->think_toks >= st->params.thinking_token_budget) {
       st->next_tok = tok_.think_close_id();
     } else if (st->tc_state && st->tc_state->next_forced_token(forced)) {
@@ -3303,7 +3825,7 @@ bool MiniCpmoEngine::step_active_decode_batched(ActiveGenState** batch, std::uin
         st->next_tok = st->tc_state->intercept_sampled_token(st->next_tok, st->in_thinking);
       }
     }
-    const bool keep = emit_active_token(*st, st->next_tok);
+    const bool keep = emit_active_token(*st, st->next_tok, nullptr);
     if (!keep || bk.seq_len + 1u >= bk.max_ctx) {
       st->phase = ActiveGenState::Phase::Done;
     }
@@ -3334,16 +3856,28 @@ void MiniCpmoEngine::finish_active_gen(ActiveGenState& st, void* stream) {
     st.out.spec_avg_verify_k =
         static_cast<double>(st.verify_k_sum) / static_cast<double>(st.out.spec_steps);
   }
-  parse_minicpmo_turn(st.out.raw_output, st.prep.start_in_thinking, st.out.thinking, st.out.content,
-                      st.out.tool_calls);
-  if (st.cancelled) {
-    st.out.finish_reason = "interrupted";
-  } else if (!st.out.tool_calls.empty()) {
-    st.out.finish_reason = "tool_calls";
-  } else if (st.hit_stop) {
-    st.out.finish_reason = "stop";
+  if (st.params.raw_completion) {
+    st.out.thinking.clear();
+    st.out.tool_calls.clear();
+    st.out.content = st.out.raw_output;
+    if (st.cancelled) st.out.finish_reason = "interrupted";
+    else if (st.hit_stop) st.out.finish_reason = "stop";
+    else st.out.finish_reason = "length";
   } else {
-    st.out.finish_reason = "length";
+    parse_minicpmo_turn(st.out.raw_output, st.prep.start_in_thinking, st.out.thinking,
+                        st.out.content, st.out.tool_calls,
+                        st.params.tool_schema_jsons.empty() ? nullptr
+                                                            : &st.params.tool_schema_jsons,
+                        st.params.request_id);
+    if (st.cancelled) {
+      st.out.finish_reason = "interrupted";
+    } else if (!st.out.tool_calls.empty()) {
+      st.out.finish_reason = "tool_calls";
+    } else if (st.hit_stop) {
+      st.out.finish_reason = "stop";
+    } else {
+      st.out.finish_reason = "length";
+    }
   }
   st.phase = ActiveGenState::Phase::Done;
 }

@@ -202,8 +202,8 @@ struct DsparkStepHeader {
 
 struct DsparkHostPinned {
   DsparkStepHeader hdr;
-  std::uint32_t draft_toks[MiniCpmoDsparkDrafter::kBlockSize];
-  float draft_conf[MiniCpmoDsparkDrafter::kBlockSize];
+  std::uint32_t draft_toks[MiniCpmoDsparkDrafter::kVerifyBlockSize];
+  float draft_conf[MiniCpmoDsparkDrafter::kVerifyBlockSize];
   std::uint32_t ctx_pos0;
 };
 
@@ -218,16 +218,16 @@ std::unordered_map<const MiniCpmoDsparkDrafter*, HotLmNvfp4Meta>& hot_lm_meta_ma
   return m;
 }
 
-// Host-side CUDA graphs for `append_context` (keyed by instance, bank, n_rows in 1..15)
+// Host-side CUDA graphs for `append_context` (keyed by instance, bank, n_rows in 1..16)
 struct CtxAppendGraphState {
-  cudaGraphExec_t exec[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
-  const void* taps_ptr[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
-  bool failed[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
-  std::uint32_t warmup[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
+  cudaGraphExec_t exec[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kVerifyBlockSize + 1]{};
+  const void* taps_ptr[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kVerifyBlockSize + 1]{};
+  bool failed[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kVerifyBlockSize + 1]{};
+  std::uint32_t warmup[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kVerifyBlockSize + 1]{};
 
   void destroy_all() {
     for (int b = 0; b < MiniCpmoDsparkDrafter::kMaxBanks; ++b) {
-      for (std::uint32_t r = 0u; r <= MiniCpmoDsparkDrafter::kBlockSize; ++r) {
+      for (std::uint32_t r = 0u; r <= MiniCpmoDsparkDrafter::kVerifyBlockSize; ++r) {
         if (exec[b][r]) {
           cudaGraphExecDestroy(exec[b][r]);
           exec[b][r] = nullptr;
@@ -314,11 +314,11 @@ void MiniCpmoDsparkDrafter::rewind_bank(int bank, std::uint32_t new_ctx_len) noe
   }
 }
 
-std::uint32_t MiniCpmoDsparkDrafter::choose_verify_k(const float conf[kBlockSize],
+std::uint32_t MiniCpmoDsparkDrafter::choose_verify_k(const float conf[kVerifyBlockSize],
                                                      std::uint32_t max_k,
                                                      float cum_threshold,
                                                      std::uint32_t ctx_len) noexcept {
-  const std::uint32_t cap = std::min(max_k, kBlockSize);
+  const std::uint32_t cap = std::min(max_k, kVerifyBlockSize);
   if (cap <= 2u) return cap;
   (void)cum_threshold;
   // Wave D10: Calibrated to GB10's measured Wave D10 verify latency curve + `M > 8` m8->m16 cliff:
@@ -714,8 +714,8 @@ bool MiniCpmoDsparkDrafter::load(const std::string& safetensors_path, int num_ba
   sc_bytes += align256(static_cast<std::size_t>(kCtxChunk) * (kNumTaps * kHidden / 2u)); // quant fp4
   sc_bytes += align256(nvfp4_swz_scale_bytes(kCtxChunk, kNumTaps * kHidden));         // quant sf
   sc_bytes += align256(sizeof(DsparkStepHeader));
-  sc_bytes += align256(kBlockSize * sizeof(std::uint32_t));
-  sc_bytes += align256(kBlockSize * sizeof(float));
+  sc_bytes += align256(kVerifyBlockSize * sizeof(std::uint32_t));
+  sc_bytes += align256(kVerifyBlockSize * sizeof(float));
 
   if (cudaMalloc(&d_scratch_slab_, sc_bytes) != cudaSuccess ||
       cudaMallocHost(&h_pinned_, sizeof(DsparkHostPinned)) != cudaSuccess) {
@@ -757,8 +757,8 @@ bool MiniCpmoDsparkDrafter::load(const std::string& safetensors_path, int num_ba
   d_block_pos_ = d_step_hdr_ + kBlockSize;
   d_ctx_ring_info_ = d_block_pos_ + kBlockSize;
   d_anchor_ = d_ctx_ring_info_ + 2u;
-  d_draft_toks_ = static_cast<std::uint32_t*>(alloc_s(kBlockSize * sizeof(std::uint32_t)));
-  d_draft_conf_ = static_cast<float*>(alloc_s(kBlockSize * sizeof(float)));
+  d_draft_toks_ = static_cast<std::uint32_t*>(alloc_s(kVerifyBlockSize * sizeof(std::uint32_t)));
+  d_draft_conf_ = static_cast<float*>(alloc_s(kVerifyBlockSize * sizeof(float)));
   // Zero d_markov_scratch_ (includes tail slots +7680 d_ctx_pos0 and +7684 d_splitk_done_cnt!)
   cudaMemsetAsync(d_markov_scratch_, 0, 8192u, s);
   cudaStreamSynchronize(s);
@@ -807,7 +807,7 @@ bool MiniCpmoDsparkDrafter::append_context(int bank, const void* d_taps_5h, std:
     return !(e && std::strcmp(e, "0") == 0);
   }();
 
-  if (n_rows <= kBlockSize) {
+  if (n_rows <= kVerifyBlockSize) {
     auto s = static_cast<cudaStream_t>(stream);
     auto* hp = static_cast<DsparkHostPinned*>(h_pinned_);
     hp->ctx_pos0 = pos0;
@@ -908,8 +908,8 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
                                     const void* d_target_embed, const void* d_lm_head_w,
                                     const float* d_lm_head_row_scale, bool lm_head_is_fp8,
                                     const Q2LmHeadView* q2_lm_head, void* d_shared_logits,
-                                    std::uint32_t out_block[kBlockSize],
-                                    float out_conf[kBlockSize], void* stream,
+                                    std::uint32_t out_block[kVerifyBlockSize],
+                                    float out_conf[kVerifyBlockSize], void* stream,
                                     std::string* err_out) {
   if (!loaded_ || bank < 0 || bank >= num_banks_) {
     if (err_out) *err_out = "DSpark not loaded or invalid bank";
@@ -1117,14 +1117,14 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
     emit_body();
   }
 
-  cudaMemcpyAsync(hp->draft_toks, d_draft_toks_, kBlockSize * sizeof(std::uint32_t),
+  cudaMemcpyAsync(hp->draft_toks, d_draft_toks_, kVerifyBlockSize * sizeof(std::uint32_t),
                   cudaMemcpyDeviceToHost, s);
-  cudaMemcpyAsync(hp->draft_conf, d_draft_conf_, kBlockSize * sizeof(float),
+  cudaMemcpyAsync(hp->draft_conf, d_draft_conf_, kVerifyBlockSize * sizeof(float),
                   cudaMemcpyDeviceToHost, s);
   cudaStreamSynchronize(s);
 
-  std::memcpy(out_block, hp->draft_toks, kBlockSize * sizeof(std::uint32_t));
-  std::memcpy(out_conf, hp->draft_conf, kBlockSize * sizeof(float));
+  std::memcpy(out_block, hp->draft_toks, kVerifyBlockSize * sizeof(std::uint32_t));
+  std::memcpy(out_conf, hp->draft_conf, kVerifyBlockSize * sizeof(float));
   return true;
 #endif
 }

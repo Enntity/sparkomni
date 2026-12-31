@@ -24,6 +24,9 @@ namespace glitter::minicpmo {
 class DualSamCopyDrafter {
  public:
   static constexpr std::uint32_t kSeedN = 4u;
+  static constexpr std::uint32_t kMinMatchLen = 8u;
+  static constexpr std::uint32_t kLongMatchLen = 16u;
+  static constexpr std::uint32_t kFastVerifyCap = 8u;  // Stay on GB10 fast M<=8 m8/t1 MoE path
   static constexpr std::uint32_t kMaxHops = 256u;
   static constexpr std::uint32_t kMaxSuffixExtend = 64u;
   static constexpr std::uint32_t kMinDraftTokens = 3u;
@@ -34,8 +37,10 @@ class DualSamCopyDrafter {
     tokens_.clear();
     prev_.clear();
     head_.clear();
-    consec_zero_accept_ = 0u;
+    consec_low_accept_ = 0u;
+    backoff_lvl_ = 0u;
     cooldown_steps_ = 0u;
+    ewma_accept_ = 4.0f;
 
     const std::size_t start =
         (prompt_ids.size() > kMaxPromptSeed) ? (prompt_ids.size() - kMaxPromptSeed) : 0u;
@@ -64,14 +69,14 @@ class DualSamCopyDrafter {
 
   /// Propose `[anchor, d_1, ..., d_{k-1}]` into `out_block` (with `out_block[0] == anchor`).
   /// Returns total block size `verify_k` in `[kMinDraftTokens + 1, max_verify_k]`, or `0` if
-  /// no suitable copy match is available (caller falls back to DFlash2).
+  /// no suitable long verbatim copy match is available (caller falls back to DSpark-15).
   std::uint32_t propose(std::uint32_t anchor, std::uint32_t max_verify_k,
                         std::uint32_t* out_block) {
     if (cooldown_steps_ > 0u) {
       --cooldown_steps_;
       return 0u;
     }
-    if (max_verify_k <= kMinDraftTokens || tokens_.size() <= kSeedN) return 0u;
+    if (max_verify_k <= kMinDraftTokens || tokens_.size() <= kMinMatchLen) return 0u;
     if (tokens_.back() != anchor) return 0u;
 
     const std::uint32_t tail = static_cast<std::uint32_t>(tokens_.size() - 1u);
@@ -89,32 +94,42 @@ class DualSamCopyDrafter {
     std::uint32_t best_short_at = kNone;
 
     for (std::uint32_t hops = 0u; hops < kMaxHops && cur != kNone; ++hops) {
-      if (cur + 1u < tail && cur >= kSeedN - 1u && match4(cur, tail)) {
+      if (cur + 1u < tail && cur >= kMinMatchLen - 1u && match4(cur, tail)) {
         std::uint32_t mlen = kSeedN;
         while (mlen < kMaxSuffixExtend && cur >= mlen && tail >= mlen &&
                tokens_[cur - mlen] == tokens_[tail - mlen]) {
           ++mlen;
         }
-        const std::uint32_t avail = tail - cur;
-        if (avail >= want_drafts) {
-          if (mlen > best_full_len) {
-            best_full_len = mlen;
-            best_full_at = cur;
-            if (mlen >= kMaxSuffixExtend) break;
+        if (mlen >= kMinMatchLen) {
+          const std::uint32_t avail = tail - cur;
+          if (avail >= want_drafts) {
+            if (mlen > best_full_len) {
+              best_full_len = mlen;
+              best_full_at = cur;
+              if (mlen >= kMaxSuffixExtend) break;
+            }
+          } else if (avail >= kMinDraftTokens && mlen > best_short_len) {
+            best_short_len = mlen;
+            best_short_at = cur;
           }
-        } else if (avail >= kMinDraftTokens && mlen > best_short_len) {
-          best_short_len = mlen;
-          best_short_at = cur;
         }
       }
       cur = prev_[cur];
     }
 
-    const std::uint32_t chosen = (best_full_at != kNone) ? best_full_at : best_short_at;
-    if (chosen == kNone) return 0u;
+    const bool use_full = (best_full_at != kNone);
+    const std::uint32_t chosen = use_full ? best_full_at : best_short_at;
+    const std::uint32_t chosen_mlen = use_full ? best_full_len : best_short_len;
+    if (chosen == kNone || chosen_mlen < kMinMatchLen) return 0u;
 
+    // Never smash GB10's M>8 (m8->m16 / t1->t2) MoE cliff unless we have both a long verbatim
+    // suffix match (>= 16 tokens) AND proven high rolling copy acceptance (>= 5.0 drafts/step).
+    std::uint32_t cap_verify_k = max_verify_k;
+    if (chosen_mlen < kLongMatchLen || ewma_accept_ < 5.0f) {
+      cap_verify_k = std::min(cap_verify_k, kFastVerifyCap);
+    }
     const std::uint32_t avail = tail - chosen;
-    const std::uint32_t n_draft = std::min(want_drafts, avail);
+    const std::uint32_t n_draft = std::min({cap_verify_k - 1u, avail, chosen_mlen});
     if (n_draft < kMinDraftTokens) return 0u;
 
     out_block[0] = anchor;
@@ -125,14 +140,19 @@ class DualSamCopyDrafter {
   }
 
   void observe_result(std::uint32_t accepted_drafts) {
-    if (accepted_drafts == 0u) {
-      ++consec_zero_accept_;
-      if (consec_zero_accept_ >= 2u) {
-        cooldown_steps_ = 4u;
-        consec_zero_accept_ = 0u;
+    ewma_accept_ = 0.7f * ewma_accept_ + 0.3f * static_cast<float>(accepted_drafts);
+    if (accepted_drafts < kMinDraftTokens) {
+      ++consec_low_accept_;
+      if (consec_low_accept_ >= 2u || (accepted_drafts == 0u && backoff_lvl_ > 0u)) {
+        backoff_lvl_ = std::min<std::uint32_t>(backoff_lvl_ + 1u, 3u);
+        cooldown_steps_ = 4u << backoff_lvl_;  // 8 -> 16 -> 32 steps letting DSpark-15 run!
+        consec_low_accept_ = 0u;
       }
     } else {
-      consec_zero_accept_ = 0u;
+      consec_low_accept_ = 0u;
+      if (accepted_drafts >= 4u && backoff_lvl_ > 0u) {
+        --backoff_lvl_;
+      }
     }
   }
 
@@ -156,8 +176,10 @@ class DualSamCopyDrafter {
   std::vector<std::uint32_t> tokens_;
   std::vector<std::uint32_t> prev_;
   std::unordered_map<std::uint64_t, std::uint32_t> head_;
-  std::uint32_t consec_zero_accept_{0u};
+  std::uint32_t consec_low_accept_{0u};
+  std::uint32_t backoff_lvl_{0u};
   std::uint32_t cooldown_steps_{0u};
+  float ewma_accept_{4.0f};
 };
 
 }  // namespace glitter::minicpmo

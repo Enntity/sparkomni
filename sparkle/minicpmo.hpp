@@ -102,6 +102,17 @@ struct GenerateParams {
   std::string forced_tool_name;
   std::unordered_map<std::uint32_t, float> logit_bias;
 
+  bool ignore_eos{false};
+  bool raw_completion{false};
+  std::uint32_t min_tokens{0u};
+  std::vector<std::string> stop_sequences;
+  std::string cache_salt;
+  std::string request_id;
+  bool return_logprobs{false};
+  std::uint32_t top_logprobs{0u};
+  bool return_prompt_logprobs{false};
+  std::uint32_t prompt_top_logprobs{0u};
+
   std::uint32_t vision_max_slice_nums{9u};
   // Optional raw multimodal attachments aligned to prompt placeholders
   struct RawImage {
@@ -117,6 +128,7 @@ struct GenerateParams {
   std::vector<RawAudio> audios;
 
   std::function<bool(std::uint32_t, std::string_view)> on_token;
+  std::function<bool(std::uint32_t, std::string_view, const TokenLogprob*)> on_token_lp;
   std::function<void()> on_quantum_yield;
   std::function<bool()> should_cancel;
 };
@@ -127,6 +139,8 @@ struct GenerateResult {
   std::string raw_output;
   std::vector<ToolCall> tool_calls;
   std::vector<std::uint32_t> generated_ids;
+  std::vector<TokenLogprob> token_logprobs;
+  std::vector<TokenLogprob> prompt_logprobs;
   std::string finish_reason{"stop"};
   std::uint32_t prompt_tokens{0};
   std::uint32_t cached_tokens{0};
@@ -196,6 +210,9 @@ class MiniCpmoEngine {
     std::uint32_t prefill_cur{0};
     std::size_t next_ckpt_idx{0};
     bool want_dspark_ctx{false};
+    bool has_prev_chunk_norm{false};
+    std::vector<std::uint16_t> prev_chunk_last_norm_bf16;
+    float last_lse{0.0f};
 
     std::uint32_t next_tok{0};
     std::uint64_t rng{0x9E3779B97F4A7C15ull};
@@ -244,12 +261,19 @@ class MiniCpmoEngine {
 
   /// Tokenize a raw text prompt into a `PreparedPrompt`.
   [[nodiscard]] bool prepare_raw_prompt(std::string_view prompt, PreparedPrompt& prep_out,
-                                        std::string* err_out = nullptr) const;
+                                        std::string* err_out = nullptr,
+                                        bool add_special_tokens = true) const;
+
+  /// Build a `PreparedPrompt` directly from caller-supplied token IDs.
+  [[nodiscard]] bool prepare_token_ids_prompt(const std::vector<std::uint32_t>& ids,
+                                              PreparedPrompt& prep_out,
+                                              std::string* err_out = nullptr) const;
 
   /// Query bank capacity and exact longest prefix cache match (live + checkpoints) for routing.
   [[nodiscard]] std::uint32_t bank_max_ctx(int bank) const noexcept;
   [[nodiscard]] std::size_t bank_prefix_match_len(
-      int bank, const std::vector<std::uint32_t>& prompt_ids) const noexcept;
+      int bank, const std::vector<std::uint32_t>& prompt_ids,
+      std::string_view cache_salt = {}) const noexcept;
 
   /// Bind a prepared request onto `bank`, restoring best KV prefix and staging multimodal feats.
   [[nodiscard]] bool begin_active_gen(int bank, PreparedPrompt&& prep, const GenerateParams& params,
@@ -384,6 +408,7 @@ class MiniCpmoEngine {
 
   struct PrefixCheckpoint {
     std::vector<std::uint32_t> tokens;
+    std::string cache_salt;
     std::uint32_t rope_pos{0};
     void* d_gdn_snapshot{nullptr};  // 30L GDN H + conv state (~33.75 MiB)
     std::uint64_t last_used{0};
@@ -394,6 +419,7 @@ class MiniCpmoEngine {
     std::uint32_t seq_len{0};
     std::uint32_t rope_pos{0};
     std::vector<std::uint32_t> cached_tokens;
+    std::string cache_salt;
 
     void* d_kv_slab{nullptr};
     void* d_k_cache[kNumFullLayers]{};
@@ -428,27 +454,34 @@ class MiniCpmoEngine {
   void flush_pending_gdn_commit(int bank, void* stream);
   void save_prefix_checkpoint(int bank, void* stream);
   void try_restore_best_prefix(int bank, const std::vector<std::uint32_t>& prompt_ids,
-                               void* stream);
+                               std::string_view cache_salt, bool skip_cache, void* stream);
 
-  [[nodiscard]] bool prefill_range(int bank, const std::vector<std::uint32_t>& ids,
-                                   std::uint32_t start_idx, std::uint32_t count,
-                                   std::uint32_t chunk_sz, bool need_last_logits,
-                                   bool feed_dspark_ctx, const CanvasPos3D* canvas_pos,
-                                   const void* mm_feats_bf16,
-                                   const std::vector<std::int32_t>* h_mm_map, void* stream,
-                                   const std::function<void()>& yield_cb,
-                                   const std::function<bool()>& cancel_cb,
-                                   std::string* err_out);
+  [[nodiscard]] bool prefill_range(
+      int bank, const std::vector<std::uint32_t>& ids, std::uint32_t start_idx,
+      std::uint32_t count, std::uint32_t chunk_sz, bool need_last_logits, bool feed_dspark_ctx,
+      const CanvasPos3D* canvas_pos, const void* mm_feats_bf16,
+      const std::vector<std::int32_t>* h_mm_map, void* stream,
+      const std::function<void()>& yield_cb, const std::function<bool()>& cancel_cb,
+      std::string* err_out, bool force_dense_override = false,
+      std::vector<TokenLogprob>* prompt_lps_out = nullptr, std::uint32_t prompt_top_k = 0u,
+      bool* has_prev_norm = nullptr, std::vector<std::uint16_t>* prev_norm_bf16 = nullptr,
+      float* last_lse_out = nullptr);
 
-  void emit_decode_or_verify_step(int bank, std::uint32_t K, bool is_verify, void* stream);
+  void emit_decode_or_verify_step(int bank, std::uint32_t K, bool is_verify, void* stream,
+                                  bool exact_full_logits = false);
   [[nodiscard]] bool run_decode_or_verify_step(int bank, const std::uint32_t* tokens,
                                                std::uint32_t K, bool is_verify,
                                                std::uint32_t suppress_tok, void* stream,
-                                               std::string* err_out);
+                                               std::string* err_out, bool exact_logprob = false,
+                                               float* lse_out = nullptr);
   [[nodiscard]] bool run_batched_decode_step(const int* banks, const std::uint32_t* tokens,
                                              const std::uint32_t* suppress_toks, std::uint32_t B,
                                              void* stream, std::string* err_out);
-  [[nodiscard]] bool emit_active_token(ActiveGenState& st, std::uint32_t tok_id);
+  [[nodiscard]] TokenLogprob build_token_logprob(std::uint32_t tok_id, float lse,
+                                                 const TopKEntry* row_topk,
+                                                 std::uint32_t top_k_count, void* stream) const;
+  [[nodiscard]] bool emit_active_token(ActiveGenState& st, std::uint32_t tok_id,
+                                       const TokenLogprob* lp = nullptr);
 
   std::uint32_t sample_from_topk(const TopKEntry* row_topk, const GenerateParams& params,
                                  const std::vector<std::uint32_t>& gen_history,
@@ -553,10 +586,13 @@ class MiniCpmoEngine {
   void* d_dspark_taps_{nullptr};
   void* d_tts_hidden_cap_{nullptr};
 
-  // Logits `[16, 248168]` BF16 + multi-row TopK scratch & output
+  // Logits `[16, 248168]` BF16 + multi-row TopK + exact logprobs scratch
   void* d_logits_{nullptr};
   TopKEntry* d_topk_scratch_{nullptr};
   TopKEntry* d_topk_out_{nullptr};
+  ExactLogprobRow* d_logprob_rows_{nullptr};
+  std::uint32_t* d_logprob_targets_{nullptr};
+  void* d_prev_norm_row_{nullptr};
 #endif
 
   KvBankState banks_[kMaxBanks]{};

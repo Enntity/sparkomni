@@ -12,6 +12,15 @@ struct TopKEntry {
   std::uint32_t idx;
 };
 
+struct ExactLogprobRow {
+  float lse;
+  float target_logprob;
+  float max_val;
+  std::uint32_t target_rank;
+  std::uint32_t max_id;
+  std::uint32_t pad;
+};
+
 struct Nvfp4LinearView {
   const std::uint8_t* q{nullptr};      // [N, K/2] packed E2M1
   const std::uint8_t* s{nullptr};      // [N, K/16] row-major UE4M3 scales (for skinny_w4a16)
@@ -238,6 +247,12 @@ void launch_gpu_topk_multi_devsuppress(const void* logits_bf16, TopKEntry* block
                                        std::uint32_t vocab_size, std::uint32_t k,
                                        const std::uint32_t* d_suppress_tok, void* stream,
                                        bool per_row_suppress = false);
+
+/// Exact FP32 log-sum-exp, target-token log-probability, 1-based rank, and argmax over
+/// `[num_rows, vocab_size]` BF16 logits (`d_target_ids` may be nullptr to compute only `lse`/max).
+void launch_exact_logprobs_bf16(const void* logits_bf16, const std::uint32_t* d_target_ids,
+                                ExactLogprobRow* d_out, std::uint32_t num_rows,
+                                std::uint32_t vocab_size, void* stream);
 
 /// Load-time timed cuBLASLt pre-tuning for NVFP4 W4A4 and BF16->F32 shapes.
 void prepare_cublaslt_nvfp4_shapes(const std::pair<std::uint32_t, std::uint32_t>* nk_shapes,

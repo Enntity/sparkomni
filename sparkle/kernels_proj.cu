@@ -2476,6 +2476,163 @@ void launch_gpu_topk_multi_devsuppress(const void* logits_bf16, TopKEntry* block
              num_rows, k);
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256) exact_logprobs_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits, const std::uint32_t* __restrict__ target_ids,
+    ExactLogprobRow* __restrict__ out, std::uint32_t vocab_size) {
+  const std::uint32_t r = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t lane = tid & 31u;
+  const __nv_bfloat16* row = logits + static_cast<std::size_t>(r) * vocab_size;
+
+  const std::uint32_t tgt = (target_ids != nullptr) ? target_ids[r] : 0xFFFFFFFFu;
+  const bool has_tgt = (tgt < vocab_size);
+  const float tgt_logit = has_tgt ? __bfloat162float(row[tgt]) : -1e30f;
+
+  float lmax = -1e30f;
+  std::uint32_t lmax_id = 0u;
+
+  const std::uint32_t n_u4 = vocab_size >> 3;
+  const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(row) & 15u) == 0u);
+  if (aligned16) {
+    const auto* r4 = reinterpret_cast<const uint4*>(row);
+    for (std::uint32_t i = tid; i < n_u4; i += 256u) {
+      const uint4 w = r4[i];
+      const auto* b = reinterpret_cast<const __nv_bfloat162*>(&w);
+      const std::uint32_t base = i << 3;
+#pragma unroll
+      for (std::uint32_t j = 0u; j < 4u; ++j) {
+        const float2 f = __bfloat1622float2(b[j]);
+        const std::uint32_t id0 = base + 2u * j;
+        const std::uint32_t id1 = id0 + 1u;
+        if (f.x > lmax || (f.x == lmax && id0 < lmax_id)) {
+          lmax = f.x;
+          lmax_id = id0;
+        }
+        if (f.y > lmax || (f.y == lmax && id1 < lmax_id)) {
+          lmax = f.y;
+          lmax_id = id1;
+        }
+      }
+    }
+    for (std::uint32_t i = (n_u4 << 3) + tid; i < vocab_size; i += 256u) {
+      const float v = __bfloat162float(row[i]);
+      if (v > lmax || (v == lmax && i < lmax_id)) {
+        lmax = v;
+        lmax_id = i;
+      }
+    }
+  } else {
+    for (std::uint32_t i = tid; i < vocab_size; i += 256u) {
+      const float v = __bfloat162float(row[i]);
+      if (v > lmax || (v == lmax && i < lmax_id)) {
+        lmax = v;
+        lmax_id = i;
+      }
+    }
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    const float om = __shfl_xor_sync(0xFFFFFFFFu, lmax, off);
+    const std::uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, lmax_id, off);
+    if (om > lmax || (om == lmax && oi < lmax_id)) {
+      lmax = om;
+      lmax_id = oi;
+    }
+  }
+
+  __shared__ float s_max[8];
+  __shared__ std::uint32_t s_max_id[8];
+  __shared__ float s_sum[8];
+  __shared__ std::uint32_t s_rank[8];
+  if (lane == 0u) {
+    s_max[warp] = lmax;
+    s_max_id[warp] = lmax_id;
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    float gm = s_max[0];
+    std::uint32_t gi = s_max_id[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_max[w] > gm || (s_max[w] == gm && s_max_id[w] < gi)) {
+        gm = s_max[w];
+        gi = s_max_id[w];
+      }
+    }
+    s_max[0] = gm;
+    s_max_id[0] = gi;
+  }
+  __syncthreads();
+  const float row_max = s_max[0];
+
+  float lsum = 0.0f;
+  std::uint32_t lrank = 0u;
+  if (aligned16) {
+    const auto* r4 = reinterpret_cast<const uint4*>(row);
+    for (std::uint32_t i = tid; i < n_u4; i += 256u) {
+      const uint4 w = r4[i];
+      const auto* b = reinterpret_cast<const __nv_bfloat162*>(&w);
+#pragma unroll
+      for (std::uint32_t j = 0u; j < 4u; ++j) {
+        const float2 f = __bfloat1622float2(b[j]);
+        lsum += expf(f.x - row_max) + expf(f.y - row_max);
+        if (has_tgt) {
+          lrank += (f.x > tgt_logit ? 1u : 0u) + (f.y > tgt_logit ? 1u : 0u);
+        }
+      }
+    }
+    for (std::uint32_t i = (n_u4 << 3) + tid; i < vocab_size; i += 256u) {
+      const float v = __bfloat162float(row[i]);
+      lsum += expf(v - row_max);
+      if (has_tgt && v > tgt_logit) ++lrank;
+    }
+  } else {
+    for (std::uint32_t i = tid; i < vocab_size; i += 256u) {
+      const float v = __bfloat162float(row[i]);
+      lsum += expf(v - row_max);
+      if (has_tgt && v > tgt_logit) ++lrank;
+    }
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, off);
+    lrank += __shfl_xor_sync(0xFFFFFFFFu, lrank, off);
+  }
+  if (lane == 0u) {
+    s_sum[warp] = lsum;
+    s_rank[warp] = lrank;
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    float gsum = 0.0f;
+    std::uint32_t grank = 1u;
+    for (int w = 0; w < 8; ++w) {
+      gsum += s_sum[w];
+      grank += s_rank[w];
+    }
+    const float lse = row_max + logf(fmaxf(gsum, 1e-38f));
+    out[r].lse = lse;
+    out[r].target_logprob = has_tgt ? fminf(0.0f, tgt_logit - lse) : 0.0f;
+    out[r].max_val = row_max;
+    out[r].target_rank = has_tgt ? grank : 1u;
+    out[r].max_id = s_max_id[0];
+    out[r].pad = 0u;
+  }
+}
+
+}  // namespace
+
+void launch_exact_logprobs_bf16(const void* logits_bf16, const std::uint32_t* d_target_ids,
+                                ExactLogprobRow* d_out, std::uint32_t num_rows,
+                                std::uint32_t vocab_size, void* stream) {
+  if (num_rows == 0u || vocab_size == 0u) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  exact_logprobs_bf16_kernel<<<dim3(num_rows), dim3(256u), 0, s>>>(
+      static_cast<const __nv_bfloat16*>(logits_bf16), d_target_ids, d_out, vocab_size);
+}
+
 void prepare_cublaslt_nvfp4_shapes(const std::pair<std::uint32_t, std::uint32_t>* nk_shapes,
                                    std::size_t num_shapes, std::uint32_t ref_m, void* stream) {
   if (num_shapes == 0u || ref_m == 0u) return;

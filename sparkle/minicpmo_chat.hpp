@@ -20,6 +20,17 @@ struct ToolCall {
   std::string arguments_json;
 };
 
+struct TokenLogprob {
+  std::uint32_t token_id{0};
+  bool has_logprob{false};
+  float logprob{0.0f};
+  std::uint32_t rank{1};
+  std::vector<std::pair<std::uint32_t, float>> top_logprobs;
+};
+
+/// Generate a collision-free unique OpenAI/tool-call identifier (`chatcmpl-...`, `cmpl-...`, `call_...`).
+[[nodiscard]] std::string make_unique_id(std::string_view prefix);
+
 struct ContentPart {
   enum class Kind : std::uint8_t { Text = 0, Image = 1, Audio = 2 };
   Kind kind{Kind::Text};
@@ -36,6 +47,11 @@ struct ChatMessage {
   std::vector<ToolCall> tool_calls;
   std::vector<ContentPart> parts;
 };
+
+/// Count trailing consecutive assistant turns that emitted identical tool call signatures
+/// (same function names and canonical arguments with no intervening user message or different action).
+[[nodiscard]] std::uint32_t count_consecutive_repeated_tool_calls(
+    const std::vector<ChatMessage>& messages);
 
 struct EncodeSegment {
   std::string text;
@@ -60,7 +76,9 @@ struct EncodeSegment {
 /// Parse MiniCPM-o assistant output into `thinking_out`, `content_out`, and `tool_calls_out`.
 void parse_minicpmo_turn(std::string_view raw, bool prefilled_think_open,
                          std::string& thinking_out, std::string& content_out,
-                         std::vector<ToolCall>& tool_calls_out);
+                         std::vector<ToolCall>& tool_calls_out,
+                         const std::vector<std::string>* tool_schema_jsons = nullptr,
+                         std::string_view request_id = {});
 
 /// KV-cache invariant decode-side `tool_choice` state machine (`none` / `required` / `named`).
 class MiniCpmoToolChoiceState {
@@ -95,12 +113,18 @@ class MiniCpmoToolChoiceState {
   std::size_t force_pos_{0};
 };
 
-/// Real-time OpenAI SSE streamer supporting `<think>...</think>` and XML `<tool_call>` blocks.
+/// Real-time OpenAI SSE streamer supporting both `/v1/chat/completions` (`chat.completion.chunk`,
+/// `<think>...</think>`, XML `<tool_call>` blocks) and `/v1/completions` (`text_completion`).
 class MiniCpmoSseStreamer {
  public:
-  MiniCpmoSseStreamer(StreamSink sink, std::string model_id, bool start_in_thinking);
+  MiniCpmoSseStreamer(StreamSink sink, std::string model_id, bool start_in_thinking,
+                      std::string completion_id = {}, bool is_text_completion = false,
+                      bool ignore_eos = false, bool include_usage = true,
+                      std::int64_t created_ts = 0,
+                      const std::vector<std::string>* tool_schema_jsons = nullptr);
 
-  bool on_token(std::uint32_t tok_id, std::string_view piece, const MiniCpmoTokenizer& tok);
+  bool on_token(std::uint32_t tok_id, std::string_view piece, const MiniCpmoTokenizer& tok,
+                const TokenLogprob* lp = nullptr);
   bool emit_finish(std::string_view finish_reason, std::uint32_t prompt_tokens,
                    std::uint32_t completion_tokens, std::uint32_t cached_tokens,
                    std::string_view timing_json = {});
@@ -108,18 +132,32 @@ class MiniCpmoSseStreamer {
 
  private:
   bool emit_sse(const std::string& data_json);
-  bool emit_delta(const char* field, std::string_view text);
-  bool flush_utf8(const char* field, std::string_view piece);
+  bool emit_delta(const char* field, std::string_view text, const MiniCpmoTokenizer* tok = nullptr,
+                  const TokenLogprob* lp = nullptr);
+  bool emit_text_chunk(std::string_view text, const MiniCpmoTokenizer* tok = nullptr,
+                       const TokenLogprob* lp = nullptr);
+  bool flush_utf8(const char* field, std::string_view piece, const MiniCpmoTokenizer* tok = nullptr,
+                  const TokenLogprob* lp = nullptr);
+  bool flush_content_or_tags(std::string_view text, const MiniCpmoTokenizer* tok = nullptr,
+                             const TokenLogprob* lp = nullptr);
   bool flush_tool_xml();
 
   StreamSink sink_;
   std::string model_id_;
+  std::string completion_id_;
+  std::int64_t created_ts_{0};
+  bool is_text_completion_{false};
+  bool ignore_eos_{false};
+  bool include_usage_{true};
+  std::vector<std::string> tool_schema_jsons_;
   bool sent_role_{false};
   bool in_thinking_{false};
   bool in_tool_call_{false};
   int tool_idx_{-1};
   std::string tool_buf_;
+  std::string tag_carry_;
   std::string utf8_carry_;
+  std::size_t text_offset_{0};
 };
 
 }  // namespace glitter::minicpmo
