@@ -403,10 +403,15 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
 
   const std::uint32_t E = cfg_.num_experts;
   const std::size_t moe_tbl_per_layer =
-      align256(E * sizeof(std::uint64_t)) * 6u + align256(E * sizeof(float)) * 4u;
+      align256(E * sizeof(std::uint64_t)) * 6u + align256(E * sizeof(float)) * 4u +
+      align256(static_cast<std::size_t>(E) * cfg_.hidden_size) +
+      align256(E * sizeof(float)) +
+      align256(static_cast<std::size_t>(E) * (cfg_.hidden_size >> 1)) +
+      align256(static_cast<std::size_t>(E) * (cfg_.hidden_size >> 4)) +
+      align256(E * sizeof(float));
   const std::size_t q2_ntiles = (static_cast<std::size_t>(cfg_.vocab_size) + 15u) >> 4;
   const std::size_t q2_groups = static_cast<std::size_t>(cfg_.hidden_size) >> 5;
-  const std::size_t q2_scale_groups = static_cast<std::size_t>(cfg_.hidden_size) >> 6;
+  const std::size_t q2_scale_groups = static_cast<std::size_t>(cfg_.hidden_size) >> 7;
   const std::size_t q2_codes_bytes = align256(q2_ntiles * q2_groups * 32u * sizeof(std::uint32_t));
   const std::size_t q2_scales_bytes = align256(q2_ntiles * q2_scale_groups * 16u * sizeof(std::uint32_t));
   const std::size_t q2_work_bytes =
@@ -527,6 +532,26 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
     auto* d_g2 = static_cast<float*>(alloc_a(E * sizeof(float)));
     cudaMemcpyAsync(d_g2, h_g2.data(), E * sizeof(float), cudaMemcpyHostToDevice, s);
     mp.act_gscale = d_g2;
+
+    // One-time load-time row-wise FP8 & per-row-s2 NVFP4 quantization of MoE router weights
+    auto* rtr_fp8 =
+        static_cast<std::uint8_t*>(alloc_a(static_cast<std::size_t>(E) * cfg_.hidden_size));
+    auto* rtr_sc = static_cast<float*>(alloc_a(E * sizeof(float)));
+    launch_quant_bf16_to_fp8_rowwise(lw.moe_router, rtr_fp8, rtr_sc, E, cfg_.hidden_size, stream);
+    lw.moe_router_fp8 = rtr_fp8;
+    lw.moe_router_sc = rtr_sc;
+    if (cfg_.hidden_size == 2048u) {
+      auto* rtr_q =
+          static_cast<std::uint8_t*>(alloc_a(static_cast<std::size_t>(E) * (cfg_.hidden_size >> 1)));
+      auto* rtr_s =
+          static_cast<std::uint8_t*>(alloc_a(static_cast<std::size_t>(E) * (cfg_.hidden_size >> 4)));
+      auto* rtr_s2 = static_cast<float*>(alloc_a(E * sizeof(float)));
+      launch_quant_bf16_to_nvfp4_rowwise(lw.moe_router, rtr_q, rtr_s, rtr_s2, E, cfg_.hidden_size,
+                                         stream);
+      lw.moe_router_fp4_q = rtr_q;
+      lw.moe_router_fp4_s = rtr_s;
+      lw.moe_router_fp4_s2 = rtr_s2;
+    }
   }
 
   // Build Wave 5E-8 Q2-screened exact LM head (0-ULP vs exact FP8/BF16, ~0.55 ms!)
@@ -744,7 +769,7 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   sb += align256(C * K_top * H * 2u);                       // moe_down_out / tc3_slots
   sb += align256((cfg_.num_experts + 1u) * 4u);             // moe_offsets
   sb += align256(C * K_top * 4u) * 2u;                      // sorted_tok, tok_to_perm
-  sb += align256((cfg_.num_experts + (C * K_top) / 128u + 32u) * 4u);  // moe_tile_desc
+  sb += align256((2u * cfg_.num_experts + (C * K_top) / 64u + (C * K_top) / 128u + 64u) * 4u);  // moe_tile_desc
   sb += align256(64u);                                      // moe_tile_cnt
   sb += align256(8192u * 4u);                               // tc3_ws
   sb += align256((1024u + 64u) * I * 2u);                   // tc3_act
@@ -817,8 +842,8 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   d_moe_offsets_ = static_cast<int*>(as((cfg_.num_experts + 1u) * 4u));
   d_moe_sorted_tok_ = static_cast<int*>(as(C * K_top * 4u));
   d_moe_tok_to_perm_ = static_cast<int*>(as(C * K_top * 4u));
-  d_moe_tile_desc_ =
-      static_cast<std::uint32_t*>(as((cfg_.num_experts + (C * K_top) / 128u + 32u) * 4u));
+  d_moe_tile_desc_ = static_cast<std::uint32_t*>(
+      as((2u * cfg_.num_experts + (C * K_top) / 64u + (C * K_top) / 128u + 64u) * 4u));
   d_moe_tile_cnt_ = static_cast<std::uint32_t*>(as(64u));
   d_tc3_ws_ = static_cast<std::uint32_t*>(as(8192u * 4u));
   cudaMemsetAsync(d_tc3_ws_, 0, 8192u * 4u, static_cast<cudaStream_t>(stream));
@@ -1079,24 +1104,124 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
       acc += ms;
     };
 
-    // Layer 0 input norm (+ pre-quantized NVFP4 for cuBLASLt W4A4)
+    static const bool allow_ba_nvfp4 = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_GDN_BA_NVFP4");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool allow_fp8_router = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_FP8_ROUTER");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool allow_nvfp4_router = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_NVFP4_ROUTER");
+      return (e && std::strcmp(e, "1") == 0);
+    }();
+    static const bool allow_fused_sh_w4a4 = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_FUSED_SH_W4A4");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool allow_attn_qfp8 = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_ATTN_QFP8");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    const bool use_ba_nvfp4 = allow_ba_nvfp4 && use_w4a4_dense &&
+                              (cfg_.linear_head_dim == 128u) &&
+                              (cfg_.linear_num_value_heads == 32u) &&
+                              (cfg_.hidden_size % 64u == 0u);
+
+    // Layer 0 input norm (+ pre-quantized NVFP4 for cuBLASLt W4A4; skips 64 MB BF16 when NVFP4 BA!)
     pmark(pt_emb, [&]() {
-      launch_rms_norm_offset(d_hidden_, layers_[0].input_norm, d_normed_, n, cfg_.hidden_size,
-                             cfg_.rms_norm_eps, stream);
       if (use_w4a4_dense) {
-        launch_quant_fp4_swz_tiled(d_normed_, d_act_fp4_, d_act_sf_swz_, n, cfg_.hidden_size,
-                                   kW4A4ActInvG, stream);
+        launch_residual_add_rms_norm_offset_quant_fp4(
+            d_hidden_, nullptr, layers_[0].input_norm, use_ba_nvfp4 ? nullptr : d_normed_,
+            d_act_fp4_, d_act_sf_swz_, n, cfg_.hidden_size, cfg_.rms_norm_eps, kW4A4ActInvG,
+            stream);
+      } else {
+        launch_rms_norm_offset(d_hidden_, layers_[0].input_norm, d_normed_, n, cfg_.hidden_size,
+                               cfg_.rms_norm_eps, stream);
       }
     });
 
     for (std::uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
       const auto& lw = layers_[l];
+      static const bool allow_fuse_beta = []() -> bool {
+        const char* e = std::getenv("GLITTER_MINICPMO_FUSE_BETA");
+        return !(e && std::strcmp(e, "0") == 0);
+      }();
+      static const bool allow_fa2_w16_gate = []() -> bool {
+        const char* e = std::getenv("GLITTER_MINICPMO_FA2_W16");
+        return !(e && std::strcmp(e, "0") == 0);
+      }();
+      static const bool allow_dense_stream = []() -> bool {
+        const char* e = std::getenv("GLITTER_MINICPMO_DENSE_STREAM");
+        return !(e && std::strcmp(e, "0") == 0);
+      }();
+      // Mode: 0 = row-major BF16, 1 = HM BF16 QKV + INT8-g16 Z, 2 = HM INT8-g16 all QKVZ,
+      //       3 = Wave P6-7b 100% BIT-EXACT Head-Major BF16 QKVZ (default! zero quant drift!)
+      static const int gdn_qkvz_mode = []() -> int {
+        const char* ev2 = std::getenv("GLITTER_MINICPMO_GDN_V2");
+        const char* esm = std::getenv("GLITTER_MINICPMO_GDN_SUPD_MODE");
+        if (ev2 && std::strcmp(ev2, "0") == 0) return 0;
+        if (esm && std::atoi(esm) != 0) return 0;
+        const char* e = std::getenv("GLITTER_MINICPMO_GDN_QKVZ_I8");
+        if (e && std::strcmp(e, "0") == 0) return 0;
+        if (e && std::strcmp(e, "1") == 0) return 1;
+        if (e && std::strcmp(e, "2") == 0) return 2;
+        return 3;
+      }();
+      const bool fuse_out_resid = allow_fuse_beta && use_w4a4_dense;
+
       if (!lw.is_full) {
         // ── GDN Layer ──
+        const bool can_hm =
+            (gdn_qkvz_mode > 0) && use_w4a4_dense && gdn_h_bf16_ && (n >= 512u) &&
+            (cfg_.linear_head_dim == 128u) && (cfg_.linear_num_key_heads == 16u) &&
+            (cfg_.linear_num_value_heads == 32u) && (cfg_.hidden_size == 2048u) &&
+            (lw.gdn_qkvz.q != nullptr) && (lw.gdn_qkvz.s_swz != nullptr);
+        const bool use_hm_bf16 = can_hm && (gdn_qkvz_mode == 3);
+        const bool use_hm_zi8 = can_hm && (gdn_qkvz_mode == 1);
+        const bool use_hm_alli8 = can_hm && (gdn_qkvz_mode == 2);
+        void* hm_z_q = nullptr;
+        void* hm_sc = nullptr;
+        if (use_hm_bf16) {
+          hm_z_q = d_proj_big_;  // Sentinel (`hm_z_q != nullptr && hm_sc == nullptr`) -> HM BF16!
+        } else if (use_hm_zi8) {
+          const std::size_t qkv_bytes =
+              (static_cast<std::size_t>(n) * cfg_.gdn_conv_dim() * 2u + 255u) &
+              ~static_cast<std::size_t>(255u);
+          const std::size_t zq_bytes =
+              (static_cast<std::size_t>(n) * cfg_.gdn_val_dim() + 255u) &
+              ~static_cast<std::size_t>(255u);
+          hm_z_q = static_cast<std::uint8_t*>(d_proj_big_) + qkv_bytes;
+          hm_sc = static_cast<std::uint8_t*>(d_proj_big_) + qkv_bytes + zq_bytes;
+        } else if (use_hm_alli8) {
+          const std::size_t qkvz_sc_off =
+              (static_cast<std::size_t>(n) * (cfg_.gdn_conv_dim() + cfg_.gdn_val_dim()) + 255u) &
+              ~static_cast<std::size_t>(255u);
+          hm_sc = static_cast<std::uint8_t*>(d_proj_big_) + qkvz_sc_off;
+        }
         pmark(pt_gdn_qkvz, [&]() {
-          launch_dense_linear(d_normed_, use_w4a4_dense ? d_act_fp4_ : nullptr,
-                              use_w4a4_dense ? d_act_sf_swz_ : nullptr, kW4A4ActG, lw.gdn_qkvz,
-                              d_proj_big_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
+          if (use_hm_bf16) {
+            launch_gdn_qkvz_w4a4_hm_qkv_bf16_z_i8(
+                d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.gdn_qkvz, d_proj_big_, nullptr, nullptr,
+                n, (cfg_.gdn_conv_dim() + cfg_.gdn_val_dim()) >> 7, stream);
+          } else if (use_hm_zi8) {
+            launch_gdn_qkvz_w4a4_hm_qkv_bf16_z_i8(
+                d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.gdn_qkvz, d_proj_big_, hm_z_q, hm_sc, n,
+                cfg_.gdn_conv_dim() >> 7, stream);
+          } else if (use_hm_alli8) {
+            launch_gdn_qkvz_w4a4_hm_i8(d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.gdn_qkvz,
+                                       d_proj_big_, hm_sc, n, stream);
+          } else if (allow_dense_stream && use_w4a4_dense && n >= 1024u &&
+                     lw.gdn_qkvz.q != nullptr && lw.gdn_qkvz.s_swz != nullptr &&
+                     (lw.gdn_qkvz.N % 128u == 0u) && (lw.gdn_qkvz.K % 128u == 0u)) {
+            launch_dense_w4a4_streaming_bf16(d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.gdn_qkvz,
+                                             d_proj_big_, n, false, stream);
+          } else {
+            launch_dense_linear(d_normed_, use_w4a4_dense ? d_act_fp4_ : nullptr,
+                                use_w4a4_dense ? d_act_sf_swz_ : nullptr, kW4A4ActG, lw.gdn_qkvz,
+                                d_proj_big_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
+          }
         });
         pmark(pt_gdn_op, [&]() {
           launch_gdn_prefill(
@@ -1106,37 +1231,74 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
               use_w4a4_dense ? nullptr : d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
               use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActInvG, n, cfg_.linear_num_key_heads,
               cfg_.linear_num_value_heads, cfg_.hidden_size, cfg_.linear_head_dim, cfg_.rms_norm_eps,
-              cfg_.rms_norm_eps, stream);
+              cfg_.rms_norm_eps, stream, use_ba_nvfp4 ? d_act_fp4_ : nullptr,
+              use_ba_nvfp4 ? d_act_sf_swz_ : nullptr, kW4A4ActG, hm_sc, hm_z_q);
         });
         pmark(pt_gdn_o, [&]() {
-          launch_dense_linear(d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
-                              use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActG, lw.gdn_out,
-                              d_sub_out_, n, d_act_fp4_, d_act_sf_swz_, stream);
+          if (allow_dense_stream && use_w4a4_dense && n >= 2048u && lw.gdn_out.q != nullptr &&
+              lw.gdn_out.s_swz != nullptr && (lw.gdn_out.N % 128u == 0u) &&
+              (lw.gdn_out.K % 128u == 0u)) {
+            launch_dense_w4a4_streaming_bf16(d_aux_fp4_, d_aux_sf_swz_, kW4A4ActG, lw.gdn_out,
+                                             fuse_out_resid ? d_hidden_ : d_sub_out_, n,
+                                             fuse_out_resid, stream);
+          } else {
+            launch_dense_linear(d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
+                                use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActG, lw.gdn_out,
+                                fuse_out_resid ? d_hidden_ : d_sub_out_, n, d_act_fp4_, d_act_sf_swz_,
+                                stream, fuse_out_resid ? 1.0f : 0.0f,
+                                fuse_out_resid ? d_sub_out_ : nullptr);
+          }
         });
       } else {
         // ── Gated Full Attention Layer ──
+        const bool use_fp8_fa2 = !use_bf16_attn_ && (pos0 + n > 64u);
+        const bool zero_copy_gate = allow_fa2_w16_gate && use_fp8_fa2 && use_w4a4_dense && (n >= 64u);
+        const bool use_qfp8 = allow_attn_qfp8 && zero_copy_gate && (cfg_.attn_head_dim == 256u);
+        auto* q_fp8_ptr = use_qfp8 ? static_cast<std::uint8_t*>(d_z_or_q_) : nullptr;
+        auto* q_sc_ptr =
+            use_qfp8
+                ? reinterpret_cast<float*>(q_fp8_ptr + static_cast<std::size_t>(n) * cfg_.attn_q_dim())
+                : nullptr;
         pmark(pt_attn_qkv, [&]() {
-          launch_dense_linear(d_normed_, use_w4a4_dense ? d_act_fp4_ : nullptr,
-                              use_w4a4_dense ? d_act_sf_swz_ : nullptr, kW4A4ActG, lw.attn_qkv,
-                              d_proj_big_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
+          if (allow_dense_stream && use_w4a4_dense && n >= 1024u && lw.attn_qkv.q != nullptr &&
+              lw.attn_qkv.s_swz != nullptr && (lw.attn_qkv.N % 128u == 0u) &&
+              (lw.attn_qkv.K % 128u == 0u)) {
+            launch_dense_w4a4_streaming_bf16(d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.attn_qkv,
+                                             d_proj_big_, n, false, stream);
+          } else {
+            launch_dense_linear(d_normed_, use_w4a4_dense ? d_act_fp4_ : nullptr,
+                                use_w4a4_dense ? d_act_sf_swz_ : nullptr, kW4A4ActG, lw.attn_qkv,
+                                d_proj_big_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
+          }
         });
         pmark(pt_attn_prep, [&]() {
           launch_attn_qkv_norm_mrope_cache(
-              d_proj_big_, lw.attn_q_norm, lw.attn_k_norm, d_pt, d_ph, d_pw, pos0, nullptr, d_z_or_q_,
-              d_gdn_raw_or_gate_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], n,
-              cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
-              cfg_.attn_rotary_dim, cfg_.rope_theta, cfg_.rms_norm_eps, stream);
+              d_proj_big_, lw.attn_q_norm, lw.attn_k_norm, d_pt, d_ph, d_pw, pos0, nullptr,
+              use_qfp8 ? nullptr : d_z_or_q_, zero_copy_gate ? nullptr : d_gdn_raw_or_gate_,
+              bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], n, cfg_.num_attention_heads,
+              cfg_.num_key_value_heads, cfg_.attn_head_dim, cfg_.attn_rotary_dim, cfg_.rope_theta,
+              cfg_.rms_norm_eps, stream, nullptr, q_fp8_ptr, q_sc_ptr);
         });
         pmark(pt_attn_op, [&]() {
-          if (!use_bf16_attn_ && (pos0 + n > 64u)) {
+          if (use_fp8_fa2) {
+            const void* gate_ptr =
+                zero_copy_gate
+                    ? static_cast<const void*>(static_cast<const std::uint8_t*>(d_proj_big_) +
+                                               static_cast<std::size_t>(cfg_.attn_head_dim) * 2u)
+                    : d_gdn_raw_or_gate_;
+            const std::uint32_t g_tok_st =
+                zero_copy_gate ? (2u * cfg_.num_attention_heads + 2u * cfg_.num_key_value_heads) *
+                                     cfg_.attn_head_dim
+                               : 0u;
+            const std::uint32_t g_hd_st = zero_copy_gate ? (2u * cfg_.attn_head_dim) : 0u;
             launch_attn_prefill_fp8_tc(
-                d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], d_gdn_raw_or_gate_,
+                d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], gate_ptr,
                 use_w4a4_dense ? nullptr : d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
                 use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActInvG,
                 bk.fp8_layers[lw.full_idx], bk.fp8_valid_len, d_attn_blk_lists_, d_attn_blk_counts_,
                 d_attn_blk_mc_weight_, kMaxSparseSelBlks, d_proj_big_, n, pos0,
                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
-                force_dense_prefill_, stream);
+                force_dense_prefill_, stream, g_tok_st, g_hd_st, q_fp8_ptr, q_sc_ptr);
           } else {
             launch_attn_prefill_bf16_tc(
                 d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], d_gdn_raw_or_gate_,
@@ -1146,32 +1308,88 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
           }
         });
         pmark(pt_attn_o, [&]() {
-          launch_dense_linear(d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
-                              use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActG, lw.attn_o,
-                              d_sub_out_, n, d_act_fp4_, d_act_sf_swz_, stream);
+          if (allow_dense_stream && use_w4a4_dense && n >= 2048u && lw.attn_o.q != nullptr &&
+              lw.attn_o.s_swz != nullptr && (lw.attn_o.N % 128u == 0u) &&
+              (lw.attn_o.K % 128u == 0u)) {
+            launch_dense_w4a4_streaming_bf16(d_aux_fp4_, d_aux_sf_swz_, kW4A4ActG, lw.attn_o,
+                                             fuse_out_resid ? d_hidden_ : d_sub_out_, n,
+                                             fuse_out_resid, stream);
+          } else {
+            launch_dense_linear(d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
+                                use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActG, lw.attn_o,
+                                fuse_out_resid ? d_hidden_ : d_sub_out_, n, d_act_fp4_, d_act_sf_swz_,
+                                stream, fuse_out_resid ? 1.0f : 0.0f,
+                                fuse_out_resid ? d_sub_out_ : nullptr);
+          }
         });
       }
 
-      // Fused residual add + post-attn offset-1 RMSNorm (+ NVFP4 swz + linear MoE scales!)
+      // Fused residual add (skipped when fused into cuBLASLt beta=1.0!) + post-attn RMSNorm + FP4
+      static const bool allow_fused_router = []() -> bool {
+        const char* e = std::getenv("GLITTER_MINICPMO_FUSED_ROUTER");
+        return !(e && std::strcmp(e, "0") == 0);
+      }();
+      const bool use_fused_router = allow_fused_router && (n >= 64u) &&
+                                    (cfg_.num_experts == 256u) && (cfg_.hidden_size == 2048u) &&
+                                    (cfg_.num_experts_per_tok == 8u);
       const bool reuse_act_for_moe = (use_w4a4_dense && use_w4a4_moe);
+      const bool fuse_sh_scale = use_fused_router && use_w4a4_dense && use_w4a4_moe &&
+                                 (lw.moe_sh_gate_w != nullptr);
+      const bool use_nvfp4_router = allow_nvfp4_router && fuse_sh_scale &&
+                                    (lw.moe_router_fp4_q != nullptr) &&
+                                    (lw.moe_router_fp4_s != nullptr) &&
+                                    (lw.moe_router_fp4_s2 != nullptr);
+      const bool use_fp8_router = (!use_nvfp4_router) && allow_fp8_router && fuse_sh_scale &&
+                                  (lw.moe_router_fp8 != nullptr) && (lw.moe_router_sc != nullptr);
+      const bool skip_pnorm_bf16 = use_nvfp4_router || use_fp8_router;
+      static const bool allow_sh_int8 = []() -> bool {
+        const char* e = std::getenv("GLITTER_MINICPMO_SH_DOWN_INT8");
+        return !(e && std::strcmp(e, "0") == 0);
+      }();
+      const bool use_fused_sh = allow_fused_sh_w4a4 && use_w4a4_moe && reuse_act_for_moe &&
+                                fuse_sh_scale && (n >= 256u) && (cfg_.hidden_size == 2048u) &&
+                                (cfg_.shared_expert_intermediate_size == 512u) &&
+                                (lw.moe_sh_gate.q != nullptr) && (lw.moe_sh_up.q != nullptr) &&
+                                (lw.moe_sh_down.q != nullptr);
+      const bool use_sh_int8 =
+          allow_sh_int8 && use_fused_sh &&
+          moe_prefill_uses_int6_g16(n, cfg_.hidden_size, cfg_.moe_intermediate_size);
       pmark(pt_pnorm, [&]() {
         if (use_w4a4_dense) {
           launch_residual_add_rms_norm_offset_quant_fp4(
-              d_hidden_, d_sub_out_, lw.post_attn_norm, d_normed_, d_act_fp4_, d_act_sf_swz_, n,
-              cfg_.hidden_size, cfg_.rms_norm_eps, kW4A4ActInvG, stream,
-              reuse_act_for_moe ? d_moe_a_sc_ : nullptr);
+              d_hidden_, fuse_out_resid ? nullptr : d_sub_out_, lw.post_attn_norm,
+              skip_pnorm_bf16 ? nullptr : d_normed_, d_act_fp4_,
+              use_fused_sh ? nullptr : d_act_sf_swz_, n, cfg_.hidden_size, cfg_.rms_norm_eps,
+              kW4A4ActInvG, stream, reuse_act_for_moe ? d_moe_a_sc_ : nullptr,
+              fuse_sh_scale ? lw.moe_sh_gate_w : nullptr,
+              fuse_sh_scale ? d_router_logits_ : nullptr,
+              use_fp8_router ? static_cast<std::uint8_t*>(d_normed_) : nullptr,
+              use_fp8_router ? (d_router_logits_ + n) : nullptr);
         } else {
           launch_residual_add_rms_norm_offset(d_hidden_, d_sub_out_, lw.post_attn_norm, d_normed_, n,
                                               cfg_.hidden_size, cfg_.rms_norm_eps, stream);
         }
       });
 
-      // Router + Top-8
+      // Router + Top-8 (SM121 NVFP4 472-TFLOPS or FP8 254-TFLOPS or BF16 TC + warp softmax/top-8!)
       pmark(pt_router, [&]() {
-        launch_bf16_linear_f32(d_normed_, lw.moe_router, d_router_logits_, n, cfg_.num_experts,
-                               cfg_.hidden_size, stream);
-        launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_, n,
-                                       cfg_.num_experts, cfg_.num_experts_per_tok, stream);
+        if (use_nvfp4_router) {
+          launch_moe_router_fused_nvfp4_prefill(d_act_fp4_, d_moe_a_sc_, lw.moe_router_fp4_q,
+                                                lw.moe_router_fp4_s, lw.moe_router_fp4_s2,
+                                                kW4A4ActG, d_topk_ids_, d_topk_weights_, n, stream);
+        } else if (use_fp8_router) {
+          launch_moe_router_fused_fp8_prefill(
+              static_cast<const std::uint8_t*>(d_normed_), d_router_logits_ + n, lw.moe_router_fp8,
+              lw.moe_router_sc, d_topk_ids_, d_topk_weights_, n, stream);
+        } else if (use_fused_router) {
+          launch_moe_router_fused_prefill(d_normed_, lw.moe_router, d_topk_ids_, d_topk_weights_, n,
+                                          stream);
+        } else {
+          launch_bf16_linear_f32(d_normed_, lw.moe_router, d_router_logits_, n, cfg_.num_experts,
+                                 cfg_.hidden_size, stream);
+          launch_moe_router_softmax_topk(d_router_logits_, d_topk_ids_, d_topk_weights_, n,
+                                         cfg_.num_experts, cfg_.num_experts_per_tok, stream);
+        }
       });
 
       const int tap_slot =
@@ -1181,15 +1399,22 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
           (l + 1u < cfg_.num_hidden_layers) ? layers_[l + 1u].is_full : false;
 
       if (use_w4a4_moe) {
-        // Shared expert via single merged [2*I, H] SM121 cuBLASLt W4A4 GEMM + fused SiLU-quant!
+        // Shared expert: Wave P6-5 INT8-g16 (7-bit mantissa) or BF16 W4A4 (inline scale!)
         pmark(pt_sh, [&]() {
-          if (lw.moe_sh_gate_up.q != nullptr && use_w4a4_dense) {
+          if (use_fused_sh) {
+            launch_moe_shared_prefill_w4a4_bf16(d_act_fp4_, d_moe_a_sc_, kW4A4ActG, kW4A4ActInvG,
+                                                lw.moe_sh_gate, lw.moe_sh_up, lw.moe_sh_down,
+                                                d_router_logits_, d_aux_fp4_, d_aux_sf_swz_,
+                                                d_sh_out_, n, stream, use_sh_int8);
+          } else if (lw.moe_sh_gate_up.q != nullptr && use_w4a4_dense) {
             launch_dense_linear(d_normed_, d_act_fp4_, d_act_sf_swz_, kW4A4ActG, lw.moe_sh_gate_up,
                                 d_sh_gate_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
             launch_silu_mul_packed_quant_fp4(d_sh_gate_, d_aux_fp4_, d_aux_sf_swz_, n,
                                              cfg_.shared_expert_intermediate_size,
                                              lw.moe_sh_scale_g, lw.moe_sh_scale_u, kW4A4ActInvG,
                                              stream);
+            launch_dense_linear(nullptr, d_aux_fp4_, d_aux_sf_swz_, kW4A4ActG, lw.moe_sh_down,
+                                d_sh_out_, n, nullptr, nullptr, stream);
           } else {
             launch_dense_linear(d_normed_, use_w4a4_dense ? d_act_fp4_ : nullptr,
                                 use_w4a4_dense ? d_act_sf_swz_ : nullptr, kW4A4ActG, lw.moe_sh_gate,
@@ -1199,17 +1424,18 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
                                 d_sh_up_, n, d_aux_fp4_, d_aux_sf_swz_, stream);
             launch_silu_mul_quant_fp4(d_sh_gate_, d_sh_up_, d_aux_fp4_, d_aux_sf_swz_, n,
                                       cfg_.shared_expert_intermediate_size, kW4A4ActInvG, stream);
+            launch_dense_linear(nullptr, d_aux_fp4_, d_aux_sf_swz_, kW4A4ActG, lw.moe_sh_down,
+                                d_sh_out_, n, nullptr, nullptr, stream);
           }
-          launch_dense_linear(nullptr, d_aux_fp4_, d_aux_sf_swz_, kW4A4ActG, lw.moe_sh_down,
-                              d_sh_out_, n, nullptr, nullptr, stream);
         });
 
         // Routed 256E top-8 MoE via compact heavy-first SM121 W4A4 + super-fused
         // unpermute/shared-blend/residual-add/DSpark-tap/next-layer-norm-quant epilogue!
         pmark(pt_moe, [&]() {
-          void* next_norm_dst = (next_nw != nullptr && !(use_w4a4_dense && next_is_full))
-                                    ? d_normed_
-                                    : nullptr;
+          void* next_norm_dst =
+              (next_nw != nullptr && !(use_w4a4_dense && (next_is_full || use_ba_nvfp4)))
+                  ? d_normed_
+                  : nullptr;
           launch_moe_prefill_w4a4(
               d_normed_, d_topk_ids_, d_topk_weights_, d_sh_out_, lw.moe_sh_gate_w, lw.moe_routed,
               d_sub_out_, reuse_act_for_moe ? d_act_fp4_ : d_moe_a_q_, d_moe_a_sc_, d_moe_act_q_,
@@ -1221,7 +1447,8 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
               MiniCpmoDsparkDrafter::kNumTaps, next_nw, next_norm_dst,
               (next_nw != nullptr && use_w4a4_dense) ? d_act_fp4_ : nullptr,
               (next_nw != nullptr && use_w4a4_dense) ? d_act_sf_swz_ : nullptr, cfg_.rms_norm_eps,
-              kW4A4ActInvG);
+              kW4A4ActInvG, fuse_sh_scale ? d_router_logits_ : nullptr, use_fused_sh, use_sh_int8,
+              nullptr);
         });
       } else {
         // Short chunk (n <= 64): persistent TC3 fuses routed + shared + resid + tap + next norm!
@@ -1355,8 +1582,18 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
     acc += ms;
   };
 
+  static const bool allow_fuse_o_norm = []() {
+    const char* e = std::getenv("GLITTER_MINICPMO_FUSE_O_NORM");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  static const bool allow_decode_fp8_router = []() {
+    const char* e = std::getenv("GLITTER_MINICPMO_DECODE_FP8_ROUTER");
+    return (e && std::strcmp(e, "1") == 0);
+  }();
+
   for (std::uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
     const auto& lw = layers_[l];
+    bool did_fused_o_norm = false;
     if (!lw.is_full) {
       prof_mark(t_gdn_qkv, [&]() {
         launch_dense_linear(d_normed_, nullptr, nullptr, 1.0f, lw.gdn_qkvz, d_proj_big_, K, nullptr,
@@ -1386,8 +1623,16 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
         }
       });
       prof_mark(t_gdn_o, [&]() {
-        launch_dense_linear(d_attn_o_raw_, nullptr, nullptr, 1.0f, lw.gdn_out, d_sub_out_, K,
-                            nullptr, nullptr, stream);
+        if (allow_fuse_o_norm && lw.gdn_out.q != nullptr && lw.gdn_out.N == 2048u &&
+            lw.gdn_out.K == 4096u && K <= 16u) {
+          launch_dense_o_resid_norm_decode(d_attn_o_raw_, lw.gdn_out, d_sub_out_, d_hidden_,
+                                           lw.post_attn_norm, d_normed_, d_tc3_ws_ + 8190u, K,
+                                           cfg_.rms_norm_eps, stream);
+          did_fused_o_norm = true;
+        } else {
+          launch_dense_linear(d_attn_o_raw_, nullptr, nullptr, 1.0f, lw.gdn_out, d_sub_out_, K,
+                              nullptr, nullptr, stream);
+        }
       });
     } else {
       prof_mark(t_attn_qkv, [&]() {
@@ -1424,21 +1669,41 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
         }
       });
       prof_mark(t_attn_o, [&]() {
-        launch_dense_linear(d_attn_o_raw_, nullptr, nullptr, 1.0f, lw.attn_o, d_sub_out_, K,
-                            nullptr, nullptr, stream);
+        if (allow_fuse_o_norm && lw.attn_o.q != nullptr && lw.attn_o.N == 2048u &&
+            lw.attn_o.K == 4096u && K <= 16u) {
+          launch_dense_o_resid_norm_decode(d_attn_o_raw_, lw.attn_o, d_sub_out_, d_hidden_,
+                                           lw.post_attn_norm, d_normed_, d_tc3_ws_ + 8190u, K,
+                                           cfg_.rms_norm_eps, stream);
+          did_fused_o_norm = true;
+        } else {
+          launch_dense_linear(d_attn_o_raw_, nullptr, nullptr, 1.0f, lw.attn_o, d_sub_out_, K,
+                              nullptr, nullptr, stream);
+        }
       });
     }
 
-    prof_mark(t_norm, [&]() {
-      launch_residual_add_rms_norm_offset(d_hidden_, d_sub_out_, lw.post_attn_norm, d_normed_, K,
-                                          cfg_.hidden_size, cfg_.rms_norm_eps, stream);
-    });
+    if (!did_fused_o_norm) {
+      prof_mark(t_norm, [&]() {
+        launch_residual_add_rms_norm_offset(d_hidden_, d_sub_out_, lw.post_attn_norm, d_normed_, K,
+                                            cfg_.hidden_size, cfg_.rms_norm_eps, stream);
+      });
+    }
 
+    bool router_built_tc3_plan = false;
     prof_mark(t_router, [&]() {
-      if (K == 1u && cfg_.num_experts == 256u && cfg_.hidden_size == 2048u &&
+      if (allow_decode_fp8_router && lw.moe_router_fp8 != nullptr && lw.moe_router_sc != nullptr &&
+          K <= 16u && cfg_.num_experts == 256u && cfg_.hidden_size == 2048u &&
           cfg_.num_experts_per_tok == 8u) {
-        launch_moe_router_k1_fused(d_normed_, lw.moe_router, d_router_logits_, d_tc3_ws_ + 8191u,
-                                   d_topk_ids_, d_topk_weights_, stream);
+        launch_moe_router_fp8_fused(d_normed_, lw.moe_router_fp8, lw.moe_router_sc,
+                                    d_router_logits_, d_tc3_ws_ + 8191u, d_topk_ids_,
+                                    d_topk_weights_, K, stream);
+      } else if (K <= 16u && cfg_.num_experts == 256u && cfg_.hidden_size == 2048u &&
+                 cfg_.num_experts_per_tok == 8u) {
+        const bool fuse_plan = (K >= 2u && lw.moe_sh_gate.q != nullptr);
+        launch_moe_router_bf16_fused(d_normed_, lw.moe_router, d_router_logits_,
+                                     d_tc3_ws_ + 8191u, d_topk_ids_, d_topk_weights_, K, stream,
+                                     fuse_plan ? d_tc3_ws_ : nullptr, fuse_plan);
+        router_built_tc3_plan = fuse_plan;
       } else {
         launch_bf16_linear_f32(d_normed_, lw.moe_router, d_router_logits_, K, cfg_.num_experts,
                                cfg_.hidden_size, stream);
@@ -1448,41 +1713,41 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
     });
 
     const int tap_slot = dspark_.loaded() ? MiniCpmoDsparkDrafter::tap_slot_for_layer(l) : -1;
-    const void* next_nw = (l + 1u < cfg_.num_hidden_layers) ? layers_[l + 1u].input_norm : nullptr;
+    // Fuse final_norm_ right into layer 39's MoE blend+resid+norm epilogue (kills 1 launch!)
+    const void* next_nw = (l + 1u < cfg_.num_hidden_layers) ? layers_[l + 1u].input_norm : final_norm_;
 
     prof_mark(t_moe, [&]() {
-      // For K=1, write DSpark tap straight into its destination slot inside the fused down kernel!
+      // Write DSpark tap straight into its `[token, tap_slot, H]` slot inside the fused MoE epilogue
+      // for ALL K >= 1 (kills 5 `dspark_tap_pack` launches + 5 global passes per verify step!)
       void* direct_tap = nullptr;
+      std::uint32_t tap_stride = 0u;
       if (tap_slot >= 0) {
-        direct_tap = (K == 1u)
-                         ? static_cast<void*>(static_cast<std::uint8_t*>(d_dspark_taps_) +
-                                              static_cast<std::size_t>(tap_slot) * cfg_.hidden_size * 2u)
-                         : d_sub_out_;
+        direct_tap = static_cast<void*>(static_cast<std::uint8_t*>(d_dspark_taps_) +
+                                        static_cast<std::size_t>(tap_slot) * cfg_.hidden_size * 2u);
+        tap_stride = MiniCpmoDsparkDrafter::kNumTaps * cfg_.hidden_size;
       }
       launch_moe_decode_tc3_fused(
           d_normed_, d_topk_ids_, d_topk_weights_, lw.moe_routed, lw.moe_sh_gate, lw.moe_sh_up,
           lw.moe_sh_down, lw.moe_sh_gate_w, d_tc3_ws_, d_tc3_act_, d_moe_down_out_, d_sh_out_,
           d_hidden_, direct_tap, next_nw, d_normed_, K, cfg_.num_experts_per_tok, cfg_.hidden_size,
-          cfg_.rms_norm_eps, stream);
-      if (tap_slot >= 0 && K > 1u) {
-        launch_dspark_tap_pack(d_sub_out_, d_dspark_taps_, K, cfg_.hidden_size,
-                               static_cast<std::uint32_t>(tap_slot),
-                               MiniCpmoDsparkDrafter::kNumTaps, stream);
-      }
+          cfg_.rms_norm_eps, stream, tap_stride, router_built_tc3_plan);
     });
   }
 
   prof_mark(t_lm, [&]() {
-    launch_rms_norm_offset(d_hidden_, final_norm_, d_normed_, K, cfg_.hidden_size,
-                           cfg_.rms_norm_eps, stream);
     launch_lm_head_q2_exact(d_normed_, d_q2_codes_, d_q2_scales_, lm_head_w_, lm_head_row_scales_,
                             cfg_.lm_head_is_fp8, d_logits_, d_q2_row_max_, d_q2_cand_count_,
                             d_q2_cand_ids_, K, cfg_.vocab_size, cfg_.hidden_size, cfg_.vocab_size,
-                            stream);
+                            stream, is_verify ? d_suppress_tok_ : nullptr, false);
   });
   prof_mark(t_topk, [&]() {
-    launch_gpu_topk_multi_devsuppress(d_logits_, d_topk_scratch_, d_topk_out_, K, cfg_.vocab_size,
-                                      kTopKCap, d_suppress_tok_, stream);
+    if (is_verify) {
+      launch_lm_head_q2_cand_topk(d_logits_, d_q2_cand_count_, d_q2_cand_ids_, d_topk_out_, K,
+                                  cfg_.vocab_size, kTopKCap, d_suppress_tok_, stream, false);
+    } else {
+      launch_gpu_topk_multi_devsuppress(d_logits_, d_topk_scratch_, d_topk_out_, K, cfg_.vocab_size,
+                                        kTopKCap, d_suppress_tok_, stream);
+    }
   });
   if (do_prof) {
     cudaEventDestroy(pe0);
@@ -2277,7 +2542,12 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
 
       // 1. Try zero-GPU-cost Dual-SAM Copy Drafter first!
       const std::uint32_t copy_k = copy_drafter_.propose(next_tok, max_k, block);
-      if (copy_k >= 4u) {
+      static const std::uint32_t copy_min_k = []() -> std::uint32_t {
+        const char* e = std::getenv("GLITTER_MINICPMO_COPY_MIN_K");
+        if (e && *e) return std::max<std::uint32_t>(2u, static_cast<std::uint32_t>(std::atoi(e)));
+        return 4u;
+      }();
+      if (copy_k >= copy_min_k) {
         verify_k = copy_k;
         used_copy = true;
         ++out.copy_steps;
@@ -2292,7 +2562,8 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
         verify_k = (params.dspark_verify_rows >= 2u)
                        ? std::min(params.dspark_verify_rows, max_k)
                        : MiniCpmoDsparkDrafter::choose_verify_k(conf, max_k,
-                                                                params.dspark_conf_threshold);
+                                                                params.dspark_conf_threshold,
+                                                                bk.seq_len);
       }
 
       // 3. Target verify `verify_k` tokens in ONE CUDA-graphed forward pass!
@@ -2897,7 +3168,8 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
       verify_k = (st.params.dspark_verify_rows >= 2u)
                      ? std::min(st.params.dspark_verify_rows, max_k)
                      : MiniCpmoDsparkDrafter::choose_verify_k(conf, max_k,
-                                                              st.params.dspark_conf_threshold);
+                                                              st.params.dspark_conf_threshold,
+                                                              bk.seq_len);
     }
 
     const auto tv0 = std::chrono::steady_clock::now();

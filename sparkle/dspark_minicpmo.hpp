@@ -101,7 +101,8 @@ class MiniCpmoDsparkDrafter {
   /// Choose optimal verify width `K in [2, max_k]` from per-draft confidence scores.
   [[nodiscard]] static std::uint32_t choose_verify_k(const float conf[kBlockSize],
                                                      std::uint32_t max_k,
-                                                     float cum_threshold = 0.20f) noexcept;
+                                                     float cum_threshold = 0.20f,
+                                                     std::uint32_t ctx_len = 0u) noexcept;
 
  private:
   struct LayerWeights {

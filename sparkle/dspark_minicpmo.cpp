@@ -204,7 +204,45 @@ struct DsparkHostPinned {
   DsparkStepHeader hdr;
   std::uint32_t draft_toks[MiniCpmoDsparkDrafter::kBlockSize];
   float draft_conf[MiniCpmoDsparkDrafter::kBlockSize];
+  std::uint32_t ctx_pos0;
 };
+
+// Host-side per-instance Hot-LM NVFP4 state (avoids touching header struct layout / ABI!)
+struct HotLmNvfp4Meta {
+  bool is_nvfp4{false};
+  std::uint8_t* scales{nullptr};
+  float s2{1.0f};
+};
+std::unordered_map<const MiniCpmoDsparkDrafter*, HotLmNvfp4Meta>& hot_lm_meta_map() {
+  static std::unordered_map<const MiniCpmoDsparkDrafter*, HotLmNvfp4Meta> m;
+  return m;
+}
+
+// Host-side CUDA graphs for `append_context` (keyed by instance, bank, n_rows in 1..15)
+struct CtxAppendGraphState {
+  cudaGraphExec_t exec[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
+  const void* taps_ptr[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
+  bool failed[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
+  std::uint32_t warmup[MiniCpmoDsparkDrafter::kMaxBanks][MiniCpmoDsparkDrafter::kBlockSize + 1]{};
+
+  void destroy_all() {
+    for (int b = 0; b < MiniCpmoDsparkDrafter::kMaxBanks; ++b) {
+      for (std::uint32_t r = 0u; r <= MiniCpmoDsparkDrafter::kBlockSize; ++r) {
+        if (exec[b][r]) {
+          cudaGraphExecDestroy(exec[b][r]);
+          exec[b][r] = nullptr;
+        }
+        taps_ptr[b][r] = nullptr;
+        failed[b][r] = false;
+        warmup[b][r] = 0u;
+      }
+    }
+  }
+};
+std::unordered_map<const MiniCpmoDsparkDrafter*, CtxAppendGraphState>& ctx_graph_map() {
+  static std::unordered_map<const MiniCpmoDsparkDrafter*, CtxAppendGraphState> m;
+  return m;
+}
 #endif
 
 }  // namespace
@@ -246,6 +284,11 @@ void MiniCpmoDsparkDrafter::release() {
   d_hot_w2_fp8_ = nullptr;
   d_hot_w2_scales_ = nullptr;
   d_hot_w2_norms_ = nullptr;
+  hot_lm_meta_map().erase(this);
+  if (auto it = ctx_graph_map().find(this); it != ctx_graph_map().end()) {
+    it->second.destroy_all();
+    ctx_graph_map().erase(it);
+  }
   if (d_weight_slab_) {
     cudaFree(d_weight_slab_);
     d_weight_slab_ = nullptr;
@@ -273,22 +316,24 @@ void MiniCpmoDsparkDrafter::rewind_bank(int bank, std::uint32_t new_ctx_len) noe
 
 std::uint32_t MiniCpmoDsparkDrafter::choose_verify_k(const float conf[kBlockSize],
                                                      std::uint32_t max_k,
-                                                     float cum_threshold) noexcept {
+                                                     float cum_threshold,
+                                                     std::uint32_t ctx_len) noexcept {
   const std::uint32_t cap = std::min(max_k, kBlockSize);
   if (cap <= 2u) return cap;
   (void)cum_threshold;
-  // Expected-throughput optimal verify width scheduler calibrated to GB10's concave
-  // 256-expert top-8 MoE coupon-collector verify latency curve:
+  // Wave D10: Calibrated to GB10's measured Wave D10 verify latency curve + `M > 8` m8->m16 cliff:
   //   E[accept(k)] = 1 + sum_{i=1}^{k-1} prod_{j=1}^i conf[j]
-  //   cost(k)      = t_propose + t_fixed + t_moe_pool * (1 - r^k)
-  constexpr float kProposeMs = 2.05f;
-  constexpr float kFixedMs = 4.30f;
-  constexpr float kMoePoolMs = 19.60f;
-  constexpr float kReuseDecay = 0.875f;
+  //   cost(k)      = t_propose + t_fixed + t_cliff(k>8) + t_moe_pool * (1 - r^k)
+  constexpr float kProposeMs = 1.42f;
+  (void)ctx_len;
+  constexpr float fixed_ms = 5.40f;
+  constexpr float kCliffM16Ms = 2.20f;
+  constexpr float kMoePoolMs = 17.50f;
+  constexpr float kReuseDecay = 0.915f;
   static const float kConfPow = []() -> float {
     const char* e = std::getenv("GLITTER_MINICPMO_DSPARK_CONF_POW");
     if (e && *e) return std::strtof(e, nullptr);
-    return 1.12f;
+    return 1.00f;
   }();
   float prod = 1.0f;
   float exp_acc = 1.0f;
@@ -300,7 +345,8 @@ std::uint32_t MiniCpmoDsparkDrafter::choose_verify_k(const float conf[kBlockSize
     prod *= (kConfPow == 1.0f) ? c : std::pow(c, kConfPow);
     exp_acc += prod;
     decay_pow *= kReuseDecay;  // r^k
-    const float cost = kProposeMs + kFixedMs + kMoePoolMs * (1.0f - decay_pow);
+    const float cliff = (k > 8u) ? kCliffM16Ms : 0.0f;
+    const float cost = kProposeMs + fixed_ms + cliff + kMoePoolMs * (1.0f - decay_pow);
     const float tps = exp_acc / cost;
     if (tps > best_tps) {
       best_tps = tps;
@@ -332,6 +378,12 @@ bool MiniCpmoDsparkDrafter::build_hot_vocab(const void* d_target_lm_head_w,
   }
   std::vector<std::uint32_t> hot_ids;
   if (!build_minicpmo_hot_vocab(vocab_size, hot_ids)) return true;
+  if (const char* hv_env = std::getenv("GLITTER_MINICPMO_DSPARK_HOT_VOCAB"); hv_env && *hv_env) {
+    const std::uint32_t cap_n = static_cast<std::uint32_t>(std::strtoul(hv_env, nullptr, 10));
+    if (cap_n >= 4096u && cap_n < hot_ids.size()) {
+      hot_ids.resize(cap_n & ~15u);
+    }
+  }
   const std::uint32_t hot_n = static_cast<std::uint32_t>(hot_ids.size());
 
   if (d_hot_slab_) {
@@ -348,10 +400,19 @@ bool MiniCpmoDsparkDrafter::build_hot_vocab(const void* d_target_lm_head_w,
     warmup_runs_[b] = 0u;
   }
 
+  const char* nvfp4_lm_env = std::getenv("GLITTER_MINICPMO_DSPARK_LM_NVFP4");
+  const bool use_hot_nvfp4 = (nvfp4_lm_env && std::strcmp(nvfp4_lm_env, "1") == 0);
+
   std::size_t bytes = 0;
   bytes += align256(static_cast<std::size_t>(hot_n) * sizeof(std::uint32_t));  // hot_ids
-  bytes += align256(static_cast<std::size_t>(hot_n) * kHidden);                // hot_lm_fp8
-  bytes += align256(static_cast<std::size_t>(hot_n) * sizeof(float));          // hot_lm_scales
+  if (use_hot_nvfp4) {
+    bytes += align256(static_cast<std::size_t>(hot_n) * (kHidden >> 1));       // hot_lm_q
+    bytes += align256(static_cast<std::size_t>(hot_n) * (kHidden >> 4));       // hot_lm_s
+    bytes += align256(sizeof(float));                                          // hot_lm_s2_dev
+  } else {
+    bytes += align256(static_cast<std::size_t>(hot_n) * kHidden);              // hot_lm_fp8
+    bytes += align256(static_cast<std::size_t>(hot_n) * sizeof(float));        // hot_lm_scales
+  }
   bytes += align256(static_cast<std::size_t>(hot_n) * kMarkovRank);            // hot_w2_fp8
   bytes += align256(static_cast<std::size_t>(hot_n) * sizeof(float));          // hot_w2_scales
   bytes += align256(static_cast<std::size_t>(hot_n) * sizeof(float));          // hot_w2_norms
@@ -368,8 +429,15 @@ bool MiniCpmoDsparkDrafter::build_hot_vocab(const void* d_target_lm_head_w,
     return ptr;
   };
   d_hot_ids_ = static_cast<std::uint32_t*>(ah(static_cast<std::size_t>(hot_n) * 4u));
-  d_hot_lm_fp8_ = static_cast<std::uint8_t*>(ah(static_cast<std::size_t>(hot_n) * kHidden));
-  d_hot_lm_scales_ = static_cast<float*>(ah(static_cast<std::size_t>(hot_n) * 4u));
+  std::uint8_t* d_hot_lm_s = nullptr;
+  if (use_hot_nvfp4) {
+    d_hot_lm_fp8_ = static_cast<std::uint8_t*>(ah(static_cast<std::size_t>(hot_n) * (kHidden >> 1)));
+    d_hot_lm_s = static_cast<std::uint8_t*>(ah(static_cast<std::size_t>(hot_n) * (kHidden >> 4)));
+    d_hot_lm_scales_ = static_cast<float*>(ah(sizeof(float)));
+  } else {
+    d_hot_lm_fp8_ = static_cast<std::uint8_t*>(ah(static_cast<std::size_t>(hot_n) * kHidden));
+    d_hot_lm_scales_ = static_cast<float*>(ah(static_cast<std::size_t>(hot_n) * 4u));
+  }
   d_hot_w2_fp8_ = static_cast<std::uint8_t*>(ah(static_cast<std::size_t>(hot_n) * kMarkovRank));
   d_hot_w2_scales_ = static_cast<float*>(ah(static_cast<std::size_t>(hot_n) * 4u));
   d_hot_w2_norms_ = static_cast<float*>(ah(static_cast<std::size_t>(hot_n) * 4u));
@@ -377,20 +445,32 @@ bool MiniCpmoDsparkDrafter::build_hot_vocab(const void* d_target_lm_head_w,
   auto s = static_cast<cudaStream_t>(stream);
   cudaMemcpyAsync(d_hot_ids_, hot_ids.data(), static_cast<std::size_t>(hot_n) * 4u,
                   cudaMemcpyHostToDevice, s);
-  launch_dspark_gather_hot_lm_head_fp8(d_target_lm_head_w, d_target_lm_head_row_scale,
-                                       target_lm_head_is_fp8, d_hot_ids_, hot_n, kHidden,
-                                       d_hot_lm_fp8_, d_hot_lm_scales_, stream);
+  if (use_hot_nvfp4) {
+    launch_dspark_gather_hot_lm_head_nvfp4(d_target_lm_head_w, d_target_lm_head_row_scale,
+                                           target_lm_head_is_fp8, d_hot_ids_, hot_n, kHidden,
+                                           d_hot_lm_fp8_, d_hot_lm_s, d_hot_lm_scales_, stream);
+  } else {
+    launch_dspark_gather_hot_lm_head_fp8(d_target_lm_head_w, d_target_lm_head_row_scale,
+                                         target_lm_head_is_fp8, d_hot_ids_, hot_n, kHidden,
+                                         d_hot_lm_fp8_, d_hot_lm_scales_, stream);
+  }
   launch_dspark_gather_hot_markov_w2_fp8(d_markov_w2_, d_hot_ids_, hot_n, kMarkovRank,
                                          d_hot_w2_fp8_, d_hot_w2_scales_, d_hot_w2_norms_, stream);
+  float h_s2 = 1.0f;
+  if (use_hot_nvfp4) {
+    cudaMemcpyAsync(&h_s2, d_hot_lm_scales_, sizeof(float), cudaMemcpyDeviceToHost, s);
+  }
   cudaStreamSynchronize(s);
+  hot_lm_meta_map()[this] = HotLmNvfp4Meta{use_hot_nvfp4, d_hot_lm_s, h_s2};
 
   hot_vocab_size_ = hot_n;
   has_hot_vocab_ = true;
   total_bytes_ += bytes;
   std::fprintf(stderr,
-               "[glitter-minicpmo] DSpark-15 Hot-49K FP8 LM head + L2 FP8 Markov built "
+               "[glitter-minicpmo] DSpark-15 Hot-49K %s LM head + L2 FP8 Markov built "
                "(%u rows, %.1f MiB)\n",
-               hot_n, static_cast<double>(bytes) / (1024.0 * 1024.0));
+               use_hot_nvfp4 ? "NVFP4" : "FP8", hot_n,
+               static_cast<double>(bytes) / (1024.0 * 1024.0));
   return true;
 #endif
 }
@@ -628,7 +708,7 @@ bool MiniCpmoDsparkDrafter::load(const std::string& safetensors_path, int num_ba
   sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * (kQDim + 2u * kKvDim) * 2u); // qkv
   sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * kQDim * 2u);            // q
   sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * kKvDim * 2u) * 2u;      // k, v
-  sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * kNumQHeads * 4u * 258u * 4u); // attn_partials
+  sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * kNumQHeads * 24u * 258u * 4u); // attn_partials
   sc_bytes += align256(static_cast<std::size_t>(kBlockSize) * kInter * 2u) * 3u;      // gate, up, act
   sc_bytes += align256(8192u);                                                        // markov scratch
   sc_bytes += align256(static_cast<std::size_t>(kCtxChunk) * (kNumTaps * kHidden / 2u)); // quant fp4
@@ -663,7 +743,7 @@ bool MiniCpmoDsparkDrafter::load(const std::string& safetensors_path, int num_ba
   d_k_ = alloc_s(static_cast<std::size_t>(kBlockSize) * kKvDim * 2u);
   d_v_ = alloc_s(static_cast<std::size_t>(kBlockSize) * kKvDim * 2u);
   d_attn_partials_ =
-      static_cast<float*>(alloc_s(static_cast<std::size_t>(kBlockSize) * kNumQHeads * 4u * 258u * 4u));
+      static_cast<float*>(alloc_s(static_cast<std::size_t>(kBlockSize) * kNumQHeads * 24u * 258u * 4u));
   d_mlp_gate_ = alloc_s(static_cast<std::size_t>(kBlockSize) * kInter * 2u);
   d_mlp_up_ = alloc_s(static_cast<std::size_t>(kBlockSize) * kInter * 2u);
   d_mlp_act_ = alloc_s(static_cast<std::size_t>(kBlockSize) * kInter * 2u);
@@ -679,6 +759,9 @@ bool MiniCpmoDsparkDrafter::load(const std::string& safetensors_path, int num_ba
   d_anchor_ = d_ctx_ring_info_ + 2u;
   d_draft_toks_ = static_cast<std::uint32_t*>(alloc_s(kBlockSize * sizeof(std::uint32_t)));
   d_draft_conf_ = static_cast<float*>(alloc_s(kBlockSize * sizeof(float)));
+  // Zero d_markov_scratch_ (includes tail slots +7680 d_ctx_pos0 and +7684 d_splitk_done_cnt!)
+  cudaMemsetAsync(d_markov_scratch_, 0, 8192u, s);
+  cudaStreamSynchronize(s);
 
   total_bytes_ = w_bytes + kv_total + sc_bytes;
   loaded_ = true;
@@ -714,21 +797,99 @@ bool MiniCpmoDsparkDrafter::append_context(int bank, const void* d_taps_5h, std:
   constexpr std::uint32_t kCtxChunk = 256u;
   const auto* src = static_cast<const std::uint8_t*>(d_taps_5h);
   const std::size_t row_bytes = static_cast<std::size_t>(kNumTaps) * kHidden * 2u;
+  auto* d_ctx_pos0 = reinterpret_cast<std::uint32_t*>(
+      static_cast<std::uint8_t*>(d_markov_scratch_) + 7680u);
+  auto* d_done_cnt = reinterpret_cast<std::uint32_t*>(
+      static_cast<std::uint8_t*>(d_markov_scratch_) + 7684u);
 
-  std::uint32_t done = 0u;
-  while (done < n_rows) {
-    const std::uint32_t chunk = std::min(kCtxChunk, n_rows - done);
-    const void* chunk_in = src + static_cast<std::size_t>(done) * row_bytes;
+  static const bool allow_graphs = []() {
+    const char* e = std::getenv("GLITTER_MINICPMO_CUDA_GRAPHS");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
 
-    launch_dense_linear(chunk_in, nullptr, nullptr, 1.0f, fc_, d_ctx_hidden_, chunk, d_quant_fp4_,
-                        d_quant_sf_, stream);
-    launch_rms_norm_plain_bf16(d_ctx_hidden_, d_hidden_norm_, d_ctx_hidden_, chunk, kHidden,
-                               kRmsEps, stream);
-    launch_dense_linear(d_ctx_hidden_, nullptr, nullptr, 1.0f, fused_ctx_kv_, d_ctx_kv_, chunk,
-                        d_quant_fp4_, d_quant_sf_, stream);
-    launch_dspark_ctx_kv_scatter(d_ctx_kv_, ptrs, chunk, pos0 + done, kRingCap, kNumKvHeads,
-                                 kHeadDim, kRopeTheta, kRmsEps, stream);
-    done += chunk;
+  if (n_rows <= kBlockSize) {
+    auto s = static_cast<cudaStream_t>(stream);
+    auto* hp = static_cast<DsparkHostPinned*>(h_pinned_);
+    hp->ctx_pos0 = pos0;
+    cudaMemcpyAsync(d_ctx_pos0, &hp->ctx_pos0, sizeof(std::uint32_t), cudaMemcpyHostToDevice, s);
+
+    auto emit_ctx = [&]() {
+      if (use_nvfp4_) {
+        launch_dspark_linear_plain_norm_decode(src, fc_, d_attn_partials_, nullptr, d_hidden_norm_,
+                                               d_ctx_hidden_, d_done_cnt, n_rows, kRmsEps, stream);
+      } else {
+        launch_dense_linear(src, nullptr, nullptr, 1.0f, fc_, d_ctx_hidden_, n_rows, d_quant_fp4_,
+                            d_quant_sf_, stream);
+        launch_rms_norm_plain_bf16(d_ctx_hidden_, d_hidden_norm_, d_ctx_hidden_, n_rows, kHidden,
+                                   kRmsEps, stream);
+      }
+      launch_dense_linear(d_ctx_hidden_, nullptr, nullptr, 1.0f, fused_ctx_kv_, d_ctx_kv_, n_rows,
+                          d_quant_fp4_, d_quant_sf_, stream);
+      launch_dspark_ctx_kv_scatter(d_ctx_kv_, ptrs, n_rows, 0u, kRingCap, kNumKvHeads, kHeadDim,
+                                   kRopeTheta, kRmsEps, stream, d_ctx_pos0);
+    };
+
+    auto& cg = ctx_graph_map()[this];
+    if (allow_graphs && !cg.failed[bank][n_rows]) {
+      if (cg.exec[bank][n_rows] && cg.taps_ptr[bank][n_rows] == d_taps_5h) {
+        if (cudaGraphLaunch(cg.exec[bank][n_rows], s) != cudaSuccess) {
+          (void)cudaGetLastError();
+          cg.failed[bank][n_rows] = true;
+          emit_ctx();
+        }
+      } else if (cg.warmup[bank][n_rows] < 1u) {
+        ++cg.warmup[bank][n_rows];
+        emit_ctx();
+      } else {
+        if (cg.exec[bank][n_rows]) {
+          cudaGraphExecDestroy(cg.exec[bank][n_rows]);
+          cg.exec[bank][n_rows] = nullptr;
+        }
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+          emit_ctx();
+          if (cudaStreamEndCapture(s, &graph) == cudaSuccess && graph != nullptr) {
+            cudaGraphExec_t exec = nullptr;
+            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+              cg.exec[bank][n_rows] = exec;
+              cg.taps_ptr[bank][n_rows] = d_taps_5h;
+              cudaGraphDestroy(graph);
+              cudaGraphLaunch(exec, s);
+            } else {
+              cudaGraphDestroy(graph);
+              cg.failed[bank][n_rows] = true;
+              emit_ctx();
+            }
+          } else {
+            (void)cudaGetLastError();
+            cg.failed[bank][n_rows] = true;
+            emit_ctx();
+          }
+        } else {
+          (void)cudaGetLastError();
+          cg.failed[bank][n_rows] = true;
+          emit_ctx();
+        }
+      }
+    } else {
+      emit_ctx();
+    }
+  } else {
+    std::uint32_t done = 0u;
+    while (done < n_rows) {
+      const std::uint32_t chunk = std::min(kCtxChunk, n_rows - done);
+      const void* chunk_in = src + static_cast<std::size_t>(done) * row_bytes;
+
+      launch_dense_linear(chunk_in, nullptr, nullptr, 1.0f, fc_, d_ctx_hidden_, chunk, d_quant_fp4_,
+                          d_quant_sf_, stream);
+      launch_rms_norm_plain_bf16(d_ctx_hidden_, d_hidden_norm_, d_ctx_hidden_, chunk, kHidden,
+                                 kRmsEps, stream);
+      launch_dense_linear(d_ctx_hidden_, nullptr, nullptr, 1.0f, fused_ctx_kv_, d_ctx_kv_, chunk,
+                          d_quant_fp4_, d_quant_sf_, stream);
+      launch_dspark_ctx_kv_scatter(d_ctx_kv_, ptrs, chunk, pos0 + done, kRingCap, kNumKvHeads,
+                                   kHeadDim, kRopeTheta, kRmsEps, stream);
+      done += chunk;
+    }
   }
 
   const std::uint32_t new_end = pos0 + n_rows;
@@ -804,11 +965,13 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
 
     launch_embed_gather(d_block_toks_, d_target_embed, d_stream_, kBlockSize, kHidden, vocab_size_,
                         stream);
+    launch_rms_norm_plain_bf16(d_stream_, layers_[0].input_norm, d_norm_, kBlockSize, kHidden,
+                               kRmsEps, stream);
 
+    auto* d_done_cnt = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(d_markov_scratch_) + 7684u);
     for (std::uint32_t l = 0u; l < kNumLayers; ++l) {
       const auto& lw = layers_[l];
-      launch_rms_norm_plain_bf16(d_stream_, lw.input_norm, d_norm_, kBlockSize, kHidden, kRmsEps,
-                                 stream);
       launch_dense_linear(d_norm_, nullptr, nullptr, 1.0f, lw.qkv, d_qkv_, kBlockSize, d_quant_fp4_,
                           d_quant_sf_, stream);
       launch_dspark_qkv_norm_rope(d_qkv_, lw.q_norm, lw.k_norm, d_block_pos_, d_q_, d_k_, d_v_,
@@ -817,26 +980,30 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
       launch_dspark_bidir_attn_d256(d_q_, d_k_ring_[bank][l], d_v_ring_[bank][l], d_k_, d_v_,
                                     d_attn_partials_, d_attn_out_, d_ctx_ring_info_, kBlockSize,
                                     kNumQHeads, kNumKvHeads, kHeadDim, kRingCap, stream);
-      launch_dense_linear(d_attn_out_, nullptr, nullptr, 1.0f, lw.o, d_acc_, kBlockSize,
-                          d_quant_fp4_, d_quant_sf_, stream);
-      launch_bf16_residual_add_inplace(d_stream_, d_acc_, kBlockSize * kHidden, stream);
-
-      launch_rms_norm_plain_bf16(d_stream_, lw.post_attn_norm, d_norm_, kBlockSize, kHidden,
-                                 kRmsEps, stream);
       if (use_nvfp4_) {
+        launch_dspark_linear_plain_norm_decode(d_attn_out_, lw.o, d_attn_partials_, d_stream_,
+                                               lw.post_attn_norm, d_norm_, d_done_cnt, kBlockSize,
+                                               kRmsEps, stream);
         launch_nvfp4_swiglu_decode(d_norm_, lw.gate, lw.up, d_mlp_act_, kBlockSize, stream);
+        const void* next_norm_w = (l + 1u < kNumLayers) ? layers_[l + 1u].input_norm : d_final_norm_;
+        launch_dspark_linear_plain_norm_decode(d_mlp_act_, lw.down, d_attn_partials_, d_stream_,
+                                               next_norm_w, d_norm_, d_done_cnt, kBlockSize,
+                                               kRmsEps, stream);
       } else {
+        launch_dense_linear(d_attn_out_, nullptr, nullptr, 1.0f, lw.o, d_acc_, kBlockSize,
+                            d_quant_fp4_, d_quant_sf_, stream);
+        launch_bf16_residual_add_rms_norm_plain(d_stream_, d_acc_, lw.post_attn_norm, d_norm_,
+                                                kBlockSize, kHidden, kRmsEps, stream);
         launch_bf16_linear(d_norm_, lw.gate.bf16, d_mlp_gate_, kBlockSize, kInter, kHidden, stream);
         launch_bf16_linear(d_norm_, lw.up.bf16, d_mlp_up_, kBlockSize, kInter, kHidden, stream);
         launch_swiglu_bf16(d_mlp_gate_, d_mlp_up_, d_mlp_act_, kBlockSize * kInter, stream);
+        launch_dense_linear(d_mlp_act_, nullptr, nullptr, 1.0f, lw.down, d_acc_, kBlockSize,
+                            d_quant_fp4_, d_quant_sf_, stream);
+        const void* next_norm_w = (l + 1u < kNumLayers) ? layers_[l + 1u].input_norm : d_final_norm_;
+        launch_bf16_residual_add_rms_norm_plain(d_stream_, d_acc_, next_norm_w, d_norm_, kBlockSize,
+                                                kHidden, kRmsEps, stream);
       }
-      launch_dense_linear(d_mlp_act_, nullptr, nullptr, 1.0f, lw.down, d_acc_, kBlockSize,
-                          d_quant_fp4_, d_quant_sf_, stream);
-      launch_bf16_residual_add_inplace(d_stream_, d_acc_, kBlockSize * kHidden, stream);
     }
-
-    launch_rms_norm_plain_bf16(d_stream_, d_final_norm_, d_norm_, kBlockSize, kHidden, kRmsEps,
-                               stream);
     if (do_prof) cudaEventRecord(de1, s);
 
     static const bool dspark_use_q2 = []() {
@@ -846,8 +1013,20 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
     const bool use_hot = has_hot_vocab_ && !dspark_use_q2;
     const std::uint32_t logit_cols = use_hot ? hot_vocab_size_ : vocab_size_;
     if (use_hot) {
-      launch_fp8_linear(d_norm_, d_hot_lm_fp8_, d_hot_lm_scales_, d_shared_logits, kBlockSize,
-                        hot_vocab_size_, kHidden, stream);
+      const auto& meta = hot_lm_meta_map()[this];
+      if (meta.is_nvfp4 && meta.scales != nullptr) {
+        Nvfp4LinearView hot_lm{};
+        hot_lm.q = d_hot_lm_fp8_;
+        hot_lm.s = meta.scales;
+        hot_lm.s2 = meta.s2;
+        hot_lm.N = hot_vocab_size_;
+        hot_lm.K = kHidden;
+        launch_dense_linear(d_norm_, nullptr, nullptr, 1.0f, hot_lm, d_shared_logits, kBlockSize,
+                            nullptr, nullptr, stream);
+      } else {
+        launch_fp8_linear(d_norm_, d_hot_lm_fp8_, d_hot_lm_scales_, d_shared_logits, kBlockSize,
+                          hot_vocab_size_, kHidden, stream);
+      }
     } else if (dspark_use_q2 && q2_lm_head && q2_lm_head->codes && q2_lm_head->scales_h2) {
       launch_lm_head_q2_exact(d_norm_, q2_lm_head->codes, q2_lm_head->scales_h2, d_lm_head_w,
                               d_lm_head_row_scale, lm_head_is_fp8, d_shared_logits,

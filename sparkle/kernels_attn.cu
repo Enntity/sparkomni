@@ -26,6 +26,27 @@ void ensure_smq2_smem_attrs() {
     cudaFuncSetAttribute(minicpmo_smq2_prefill_select,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(Smq2PrefillSelSmem) + 1024u));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_select_nvfp4,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2PrefillSelNvfp4Smem)));
+    cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Fa2W16OptSmem)));
+    cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_fp4,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Fa2W16OptSmem)));
+    cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_fp4_q8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Fa2W16OptSmem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2Fp8W16Smem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16_fp4,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2Fp8W16Smem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16_fp4_q8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2Fp8W16Smem)));
   });
 }
 
@@ -97,10 +118,11 @@ void ensure_mrope_inv_freq(std::uint32_t rotary_dim, float theta) {
 }
 
 // Fused QKV-gate split + Qwen3.5 offset-from-1 Q/K RMSNorm + partial interleaved canvas MRoPE
-// (`rotary_dim=64`, `mrope_section=[11,11,10]`, `lane % 3` -> T/H/W) + linear BF16 KV cache write!
-// 4 warps (128 threads) per CTA: each warp owns 1 head of 1 token (lane 0..31 -> uint4 = 8 BF16).
-// Grid: (ceil((nq + nkv) / 4), num_tokens, 1), Block: (128, 1, 1).
-__global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
+// (`rotary_dim=64`, `mrope_section=[11,11,10]`, `lane % 3` -> T/H/W) + linear BF16 KV cache write
+// + Wave P6-3 6 warps/CTA (0% idle on 18 heads!), `sm[6][64]` rotary-only SMEM (dims 64..255 in regs!),
+// and optional direct `Q_fp8` + `Q_sc` output (halves Q DRAM 134 -> 68 MB/L!)!
+// Grid: (ceil((nq + nkv) / 6), num_tokens, 1), Block: (192, 1, 1).
+__global__ void __launch_bounds__(192) attn_qkv_norm_mrope_cache_d256_kernel(
     const __nv_bfloat16* __restrict__ qkv,       // [M, nq*512 + 2*nkv*256]
     const __nv_bfloat16* __restrict__ q_norm_w,  // [256]
     const __nv_bfloat16* __restrict__ k_norm_w,  // [256]
@@ -109,12 +131,14 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
     const std::uint32_t* __restrict__ pos_w,     // [M] or nullptr
     std::uint32_t start_pos,
     const std::uint32_t* __restrict__ d_step_pos,  // [0]=kv_pos0, [1]=rope_pos0 (optional)
-    __nv_bfloat16* __restrict__ q_out,             // [M, nq, 256]
-    __nv_bfloat16* __restrict__ gate_out,          // [M, nq, 256]
+    __nv_bfloat16* __restrict__ q_out,             // [M, nq, 256] (if q_fp8_opt == nullptr)
+    unsigned char* __restrict__ q_fp8_opt,         // [M, nq, 256] optional FP8 Q
+    float* __restrict__ q_sc_opt,                  // [M, nq] optional FP8 Q scale
+    __nv_bfloat16* __restrict__ gate_out,          // [M, nq, 256] or nullptr
     __nv_bfloat16* __restrict__ k_cache,           // [max_ctx, nkv, 256]
     __nv_bfloat16* __restrict__ v_cache,           // [max_ctx, nkv, 256]
     unsigned char* __restrict__ k_fp8_opt,         // [nkv, stride_blks*4, 256] or nullptr
-    unsigned int* __restrict__ v_fp8_opt,          // [nkv, stride_blks, 256] or nullptr
+    unsigned int* __restrict__ v_fp8_opt,          // [nkv, stride_blks/4, 256, 4] (V16) or nullptr
     float* __restrict__ k_scale_opt,               // [nkv, stride_blks*4] or nullptr
     float* __restrict__ v_scale_opt,               // [nkv, stride_blks*4] or nullptr
     std::uint32_t fp8_stride_blks,
@@ -125,7 +149,7 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
   if (tok >= num_tokens) return;
   const std::uint32_t warp = threadIdx.x >> 5;
   const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t h_idx = blockIdx.x * 4u + warp;
+  const std::uint32_t h_idx = blockIdx.x * 6u + warp;
   if (h_idx >= nq + nkv) return;
 
   constexpr std::uint32_t HD = 256u;
@@ -137,7 +161,7 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
   const std::uint32_t kv_pos = (d_step_pos != nullptr ? d_step_pos[0] : start_pos) + tok;
   const std::uint32_t rope_base = (d_step_pos != nullptr ? d_step_pos[1] : start_pos) + tok;
 
-  __shared__ float sm[4][256];
+  __shared__ float sm[6][64];  // Only rotary dims 0..63 touch SMEM; dims 64..255 stay in regs!
 
   const bool is_q = (h_idx < nq);
   const __nv_bfloat16* src_x = nullptr;
@@ -147,11 +171,13 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
 
   if (is_q) {
     src_x = row + static_cast<std::size_t>(h_idx) * (2u * HD);
-    const __nv_bfloat16* src_gate = src_x + HD;
-    __nv_bfloat16* dst_gate = gate_out + (static_cast<std::size_t>(tok) * nq + h_idx) * HD;
-    reinterpret_cast<uint4*>(dst_gate)[lane] = reinterpret_cast<const uint4*>(src_gate)[lane];
+    if (gate_out != nullptr) {
+      const __nv_bfloat16* src_gate = src_x + HD;
+      __nv_bfloat16* dst_gate = gate_out + (static_cast<std::size_t>(tok) * nq + h_idx) * HD;
+      reinterpret_cast<uint4*>(dst_gate)[lane] = reinterpret_cast<const uint4*>(src_gate)[lane];
+    }
     norm_w = q_norm_w;
-    dst_x = q_out + (static_cast<std::size_t>(tok) * nq + h_idx) * HD;
+    dst_x = q_out ? (q_out + (static_cast<std::size_t>(tok) * nq + h_idx) * HD) : nullptr;
   } else {
     const std::uint32_t kvh = h_idx - nq;
     kvh_cur = kvh;
@@ -161,7 +187,7 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
     const uint4 vv = reinterpret_cast<const uint4*>(src_v)[lane];
     reinterpret_cast<uint4*>(v_cache + cache_off)[lane] = vv;
 
-    // Optional inline FP8 shadow write for V (zero extra kernel launch during decode/verify!)
+    // Optional inline FP8 shadow write for V16 (zero extra kernel launch during decode/verify!)
     if (v_fp8_opt != nullptr && v_scale_opt != nullptr) {
       float vf[8];
       vf[0] = __uint_as_float(vv.x << 16);
@@ -183,16 +209,17 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
       const unsigned int pv1 = minicpmo_attn::pack4_e4m3(vf[4] * inv_vs, vf[5] * inv_vs,
                                                          vf[6] * inv_vs, vf[7] * inv_vs);
       const std::size_t total_pad = static_cast<std::size_t>(fp8_stride_blks) * 4u;
+      const std::size_t stride_blks8 = static_cast<std::size_t>(fp8_stride_blks) >> 1;
       if (lane == 0u) v_scale_opt[static_cast<std::size_t>(kvh) * total_pad + kv_pos] = vs;
-      const std::size_t blk = kv_pos >> 2;
-      const std::uint32_t sub = kv_pos & 3u;
-      unsigned char* v_bytes = reinterpret_cast<unsigned char*>(
-          v_fp8_opt + (static_cast<std::size_t>(kvh) * fp8_stride_blks + blk) * 256u);
+      const std::size_t blk8 = kv_pos >> 3;
+      const std::uint32_t sub8 = kv_pos & 7u;
+      unsigned char* v_bytes = reinterpret_cast<unsigned char*>(v_fp8_opt) +
+                               (static_cast<std::size_t>(kvh) * stride_blks8 + blk8) * 256u * 8u;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        v_bytes[(lane * 8u + static_cast<std::uint32_t>(i)) * 4u + sub] =
+        v_bytes[(lane * 8u + static_cast<std::uint32_t>(i)) * 8u + sub8] =
             static_cast<unsigned char>((pv0 >> (8 * i)) & 0xFFu);
-        v_bytes[(lane * 8u + 4u + static_cast<std::uint32_t>(i)) * 4u + sub] =
+        v_bytes[(lane * 8u + 4u + static_cast<std::uint32_t>(i)) * 8u + sub8] =
             static_cast<unsigned char>((pv1 >> (8 * i)) & 0xFFu);
       }
     }
@@ -224,10 +251,14 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
   }
   const float inv_rms = rsqrtf(sq * (1.0f / 256.0f) + eps);
 
+  float nf[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const float normed = __bfloat162float(__float2bfloat16_rn(xf[i] * inv_rms * (1.0f + wf[i])));
-    sm[warp][lane * 8u + i] = normed;
+    nf[i] = __bfloat162float(__float2bfloat16_rn(xf[i] * inv_rms * (1.0f + wf[i])));
+  }
+  if (lane < 8u) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sm[warp][lane * 8u + i] = nf[i];
   }
   __syncwarp();
 
@@ -248,19 +279,42 @@ __global__ void __launch_bounds__(128) attn_qkv_norm_mrope_cache_d256_kernel(
   }
   __syncwarp();
 
+  if (lane < 8u) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) nf[i] = sm[warp][lane * 8u + i];
+  }
+
   unsigned int ow[4];
   float kf[8];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float v0 = sm[warp][lane * 8u + 2 * i];
-    const float v1 = sm[warp][lane * 8u + 2 * i + 1];
-    const __nv_bfloat162 p = __floats2bfloat162_rn(v0, v1);
+    const __nv_bfloat162 p = __floats2bfloat162_rn(nf[2 * i], nf[2 * i + 1]);
     ow[i] = *reinterpret_cast<const unsigned int*>(&p);
     const float2 bf = __bfloat1622float2(p);
     kf[2 * i] = bf.x;
     kf[2 * i + 1] = bf.y;
   }
-  reinterpret_cast<uint4*>(dst_x)[lane] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+
+  if (is_q && q_fp8_opt != nullptr && q_sc_opt != nullptr) {
+    float aq = fmaxf(
+        fmaxf(fmaxf(fabsf(kf[0]), fabsf(kf[1])), fmaxf(fabsf(kf[2]), fabsf(kf[3]))),
+        fmaxf(fmaxf(fabsf(kf[4]), fabsf(kf[5])), fmaxf(fabsf(kf[6]), fabsf(kf[7]))));
+    aq = minicpmo_attn::warp_max(aq);
+    const float qs = aq * (1.0f / 448.0f);
+    const float inv_qs = (aq > 0.0f) ? (448.0f / aq) : 0.0f;
+    const unsigned int pq0 = minicpmo_attn::pack4_e4m3(kf[0] * inv_qs, kf[1] * inv_qs,
+                                                       kf[2] * inv_qs, kf[3] * inv_qs);
+    const unsigned int pq1 = minicpmo_attn::pack4_e4m3(kf[4] * inv_qs, kf[5] * inv_qs,
+                                                       kf[6] * inv_qs, kf[7] * inv_qs);
+    const std::size_t q_row_off = (static_cast<std::size_t>(tok) * nq + h_idx) * HD;
+    *reinterpret_cast<uint2*>(q_fp8_opt + q_row_off + lane * 8u) = make_uint2(pq0, pq1);
+    if (lane == 0u) q_sc_opt[static_cast<std::size_t>(tok) * nq + h_idx] = qs;
+    return;
+  }
+
+  if (dst_x != nullptr) {
+    reinterpret_cast<uint4*>(dst_x)[lane] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+  }
 
   // Optional inline FP8 shadow write for K (quantizing the exact post-mRoPE BF16 K!)
   if (!is_q && k_fp8_opt != nullptr && k_scale_opt != nullptr) {
@@ -290,18 +344,18 @@ void launch_attn_qkv_norm_mrope_cache(
     const std::uint32_t* d_step_pos, void* q_out_bf16, void* gate_out_bf16, void* k_cache_bf16,
     void* v_cache_bf16, std::uint32_t num_tokens, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, std::uint32_t rotary_dim, float theta, float eps, void* stream,
-    const AttnFp8BankLayerView* fp8_opt) {
+    const AttnFp8BankLayerView* fp8_opt, std::uint8_t* q_fp8_opt, float* q_sc_opt) {
   if (num_tokens == 0u) return;
   (void)head_dim;
   ensure_mrope_inv_freq(rotary_dim, theta);
   auto s = static_cast<cudaStream_t>(stream);
-  const std::uint32_t head_blocks = (nq + nkv + 3u) / 4u;
+  const std::uint32_t head_blocks = (nq + nkv + 5u) / 6u;
   const bool do_fp8 = (fp8_opt != nullptr && fp8_opt->k_fp8 != nullptr && fp8_opt->v_fp8 != nullptr);
   launch_pdl(attn_qkv_norm_mrope_cache_d256_kernel, dim3(head_blocks, num_tokens, 1u),
-             dim3(128u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(qkv_bf16),
+             dim3(192u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(qkv_bf16),
              static_cast<const __nv_bfloat16*>(q_norm_w),
              static_cast<const __nv_bfloat16*>(k_norm_w), pos_t, pos_h, pos_w, start_pos,
-             d_step_pos, static_cast<__nv_bfloat16*>(q_out_bf16),
+             d_step_pos, static_cast<__nv_bfloat16*>(q_out_bf16), q_fp8_opt, q_sc_opt,
              static_cast<__nv_bfloat16*>(gate_out_bf16),
              static_cast<__nv_bfloat16*>(k_cache_bf16), static_cast<__nv_bfloat16*>(v_cache_bf16),
              do_fp8 ? fp8_opt->k_fp8 : nullptr, do_fp8 ? fp8_opt->v_fp8 : nullptr,
@@ -323,20 +377,22 @@ void launch_attn_sync_fp8_kv(const void* k_cache_bf16, const void* v_cache_bf16,
                              std::uint32_t seq_len, std::uint32_t nkv, void* stream) {
   if (seq_len <= valid_len || fp8_view.k_fp8 == nullptr) return;
   auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t b16_start = valid_len >> 4;
+  const std::uint32_t b16_end = (seq_len + 15u) >> 4;
   const std::uint32_t b4_start = valid_len >> 2;
   const std::uint32_t b4_end = (seq_len + 3u) >> 2;
-  if (b4_end > b4_start) {
-    launch_pdl(minicpmo_kv_to_fp8_range, dim3(b4_end - b4_start, nkv, 1u), dim3(128u, 1u, 1u), 0u,
+  if (b16_end > b16_start) {
+    launch_pdl(minicpmo_kv_to_fp8_range, dim3(b16_end - b16_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
                s, static_cast<const __nv_bfloat16*>(k_cache_bf16),
                static_cast<const __nv_bfloat16*>(v_cache_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
-               fp8_view.k_scale, fp8_view.v_scale, b4_start, seq_len, nkv,
+               fp8_view.k_scale, fp8_view.v_scale, b16_start, seq_len, nkv,
                fp8_view.fp8_stride_blks);
-    if (fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
-      launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
-                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2,
-                 fp8_view.k_q2_sc, fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, seq_len, nkv,
-                 fp8_view.blk64_stride);
-    }
+  }
+  if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+    launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
+               static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
+               fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, seq_len, nkv,
+               fp8_view.blk64_stride);
   }
 }
 
@@ -347,28 +403,34 @@ void launch_attn_prefill_fp8_tc(
     std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
     float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, void* o_raw_tmp_bf16,
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
-    std::uint32_t head_dim, bool force_dense, void* stream) {
+    std::uint32_t head_dim, bool force_dense, void* stream,
+    std::uint32_t gate_tok_stride, std::uint32_t gate_head_stride,
+    const std::uint8_t* q_fp8_opt, const float* q_sc_opt) {
   if (num_tokens == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total = start_pos + num_tokens;
   const std::uint32_t upd_from = std::min(start_pos, fp8_valid_len);
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  const std::uint32_t eff_gate_tok_stride = (gate_tok_stride > 0u) ? gate_tok_stride : (nq * head_dim);
+  const std::uint32_t eff_gate_head_stride = (gate_head_stride > 0u) ? gate_head_stride : head_dim;
 
-  // 1. Incremental persistent FP8 KV + Q2_g32 + K_mean4 update for `[upd_from .. total)`!
+  // 1. Incremental persistent FP8 KV (V16!) + Q2_g32 + K_mean4 update for `[upd_from .. total)`!
+  const std::uint32_t b16_start = upd_from >> 4;
+  const std::uint32_t b16_end = (total + 15u) >> 4;
   const std::uint32_t b4_start = upd_from >> 2;
   const std::uint32_t b4_end = (total + 3u) >> 2;
-  if (b4_end > b4_start) {
-    launch_pdl(minicpmo_kv_to_fp8_range, dim3(b4_end - b4_start, nkv, 1u), dim3(128u, 1u, 1u), 0u,
+  if (b16_end > b16_start) {
+    launch_pdl(minicpmo_kv_to_fp8_range, dim3(b16_end - b16_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
                s, static_cast<const __nv_bfloat16*>(k_cache_bf16),
                static_cast<const __nv_bfloat16*>(v_cache_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
-               fp8_view.k_scale, fp8_view.v_scale, b4_start, total, nkv,
+               fp8_view.k_scale, fp8_view.v_scale, b16_start, total, nkv,
                fp8_view.fp8_stride_blks);
-    if (fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
-      launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
-                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2,
-                 fp8_view.k_q2_sc, fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, total, nkv,
-                 fp8_view.blk64_stride);
-    }
+  }
+  if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+    launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
+               static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
+               fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, total, nkv,
+               fp8_view.blk64_stride);
   }
 
   const std::uint32_t kSinkBlks = 16u;  // 128 tok
@@ -378,39 +440,111 @@ void launch_attn_prefill_fp8_tc(
   const std::uint32_t kPrefillDenseThresh = smq2_prefill_thresh_cfg();
 
   const std::uint32_t total_blks8 = (total + 7u) >> 3;
-  const bool use_smq2 = (!force_dense) && (num_tokens >= 64u) && (total > kPrefillDenseThresh) &&
+  // Route long-context query tails (`num_tokens < 64` at `total > kPrefillDenseThresh`) through
+  // SMQ2 too! Avoids 216 ms dense `2tok` fallback on short follow-up queries at 262K!
+  const bool use_smq2 = (!force_dense) && (total > kPrefillDenseThresh) &&
                         (total_blks8 > kBudgetBlks) && (fp8_view.k_mid_fp8 != nullptr) &&
                         (blk_lists_scratch != nullptr) && (blk_counts_scratch != nullptr) &&
                         (blk_mc_weight_scratch != nullptr) && (kBudgetBlks <= blk_list_stride);
 
-  if (num_tokens >= 64u) {
+  if (num_tokens >= 64u || use_smq2) {
+    ensure_smq2_smem_attrs();
+    static const std::uint32_t cfg_qpool = []() -> std::uint32_t {
+      const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_QPOOL");
+      if (e && *e) {
+        int v = std::atoi(e);
+        if (v == 1 || v == 2 || v == 4 || v == 8) return static_cast<std::uint32_t>(v);
+      }
+      return 4u;  // Default: 4-tile (64-tok) Q pooling matches K_mean4 RoPE scale (7/9 QGate, 0.000 det!)
+    }();
     const bool fuse_fp4 = (o_fp4_opt != nullptr && o_sf_swz_opt != nullptr && gate_bf16 != nullptr);
     const std::uint32_t m_pad = fuse_fp4 ? ((num_tokens + 127u) & ~127u) : num_tokens;
+    static const bool allow_fa2_w16 = []() -> bool {
+      const char* e = std::getenv("GLITTER_MINICPMO_FA2_W16");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    const bool use_w16 = allow_fa2_w16 && (head_dim == 256u);
+    const bool has_q8 = (q_fp8_opt != nullptr && q_sc_opt != nullptr);
     if (use_smq2) {
-      ensure_smq2_smem_attrs();
       const std::uint32_t num_q_tiles = (num_tokens + 15u) >> 4;
-      launch_pdl(minicpmo_smq2_prefill_select, dim3(num_q_tiles, nkv, 1u), dim3(256u, 1u, 1u),
-                 sizeof(Smq2PrefillSelSmem), s, static_cast<const __nv_bfloat16*>(q_bf16),
+      const std::uint32_t q_pool = (num_tokens <= 512u) ? 1u : cfg_qpool;
+      const std::uint32_t num_sel_ctas = (num_q_tiles + q_pool - 1u) / q_pool;
+      launch_pdl(minicpmo_smq2_prefill_select_nvfp4, dim3(num_sel_ctas, nkv, 1u),
+                 dim3(512u, 1u, 1u), sizeof(Smq2PrefillSelNvfp4Smem), s,
+                 static_cast<const __nv_bfloat16*>(q_bf16), q_fp8_opt, q_sc_opt,
                  fp8_view.k_mid_fp8, fp8_view.k_mid_scale, blk_lists_scratch, blk_counts_scratch,
                  blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
-                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, inv_sqrt_d);
-      launch_pdl(minicpmo_smq2_prefill_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
-                 dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
-                 fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
-                 static_cast<const __nv_bfloat16*>(gate_bf16),
-                 static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
-                 fuse_fp4 ? o_sf_swz_opt : nullptr, blk_lists_scratch, blk_counts_scratch,
-                 blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq, nkv,
-                 fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, q_pool, inv_sqrt_d);
+      if (use_w16) {
+        if (fuse_fp4 && has_q8) {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                     dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s, q_fp8_opt, q_sc_opt,
+                     fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                     static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                     blk_lists_scratch, blk_counts_scratch, blk_mc_weight_scratch, num_tokens,
+                     m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride,
+                     eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
+        } else if (fuse_fp4) {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_fp4, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                     dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s,
+                     static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                     fp8_view.k_scale, fp8_view.v_scale,
+                     static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                     blk_lists_scratch, blk_counts_scratch, blk_mc_weight_scratch, num_tokens,
+                     m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride,
+                     eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
+        } else {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                     dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s,
+                     static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                     fp8_view.k_scale, fp8_view.v_scale,
+                     static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), blk_lists_scratch,
+                     blk_counts_scratch, blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq,
+                     nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d);
+        }
+      } else {
+        launch_pdl(minicpmo_smq2_prefill_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                   dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                   fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                   static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
+                   fuse_fp4 ? o_sf_swz_opt : nullptr, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+      }
+    } else if (use_w16) {
+      if (fuse_fp4 && has_q8) {
+        launch_pdl(minicpmo_prefill_attn_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                   dim3(256u, 1u, 1u), sizeof(Fa2W16OptSmem), s, q_fp8_opt, q_sc_opt,
+                   fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                   static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                   num_tokens, m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks,
+                   eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
+      } else if (fuse_fp4) {
+        launch_pdl(minicpmo_prefill_attn_fp8_16tok_w16_fp4, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                   dim3(256u, 1u, 1u), sizeof(Fa2W16OptSmem), s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale,
+                   static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                   num_tokens, m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks,
+                   eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
+      } else {
+        launch_pdl(minicpmo_prefill_attn_fp8_16tok_w16, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                   dim3(256u, 1u, 1u), sizeof(Fa2W16OptSmem), s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, static_cast<__nv_bfloat16*>(o_raw_tmp_bf16),
+                   num_tokens, m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks, inv_sqrt_d);
+      }
     } else {
-      // Exact 16-token-tiled SM121 Dense FP8 FlashAttention-2 + fused NVFP4 epilogue
+      // Exact 16-token-tiled SM121 Dense FP8 FlashAttention-2
       launch_pdl(minicpmo_prefill_attn_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
                  dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
                  fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
                  static_cast<const __nv_bfloat16*>(gate_bf16),
                  static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
-                 fuse_fp4 ? o_sf_swz_opt : nullptr, nullptr, nullptr, num_tokens, m_pad, start_pos,
-                 nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+                 fuse_fp4 ? o_sf_swz_opt : nullptr, nullptr, nullptr, num_tokens, m_pad,
+                 start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d,
+                 inv_g_a);
     }
     if (!fuse_fp4 && o_bf16_opt != nullptr) {
       launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_bf16_opt,
@@ -491,29 +625,165 @@ void launch_attn_decode_gqa8_fp8_splitk(
 
   if (can_smq2) {
     ensure_smq2_smem_attrs();
+    static bool mq_smem_configured = false;
+    if (!mq_smem_configured) {
+      (void)cudaFuncSetAttribute(minicpmo_q2_decode_score_mq,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(sizeof(Smq2DecodeScoreMqSmem)));
+      (void)cudaFuncSetAttribute(minicpmo_smq2_decode_select_union,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(sizeof(Smq2DecodeSelSmem)));
+      (void)cudaFuncSetAttribute(minicpmo_smq2_decode_select_margin,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(sizeof(Smq2DecodeSelSmem)));
+      mq_smem_configured = true;
+    }
+    static const bool allow_dec_nvfp4 = []() {
+      const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_DEC_NVFP4");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool allow_mq_decode = []() {
+      const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_MQ_DECODE");
+      return !(e && std::strcmp(e, "0") == 0);
+    }();
     auto* scores_h16 = reinterpret_cast<__half*>(blk_scores_h16);
-    // Pass 1: 96-CTA per-token Q2_g32 __dp4a scan (~72 B/tok) + deterministic Top-K & Stratified MC!
-    // Early-exits in ~10 ns whenever `seq_len <= kBudgetBlks * 8` (exact dense below 8K!).
-    launch_pdl(minicpmo_smq2_decode_init, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
-               head_max_i32, d_step_pos, num_rows, nkv, kBudgetBlks, 0u);
-    launch_pdl(minicpmo_q2_decode_score, dim3(score_splits, num_rows, nkv), dim3(256u, 1u, 1u), 0u,
-               s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
-               scores_h16, head_max_i32, d_step_pos, num_rows, nq, nkv, fp8_view.blk64_stride,
-               kBudgetBlks, 0u, inv_sqrt_d);
-    launch_pdl(minicpmo_smq2_decode_select, dim3(num_pairs, nkv, 1u), dim3(256u, 1u, 1u),
-               sizeof(Smq2DecodeSelSmem), s, scores_h16, head_max_i32, blk_lists_scratch,
-               blk_counts_scratch, blk_mc_weight_scratch, d_step_pos, num_rows, nkv,
-               blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, 0u);
-    // Pass 2: Single-pass exact FP8 + Stratified-MC Split-K + Combine (zero Phase B!)
-    launch_pdl(minicpmo_smq2_decode_splitk, dim3(num_splits, num_pairs, nkv), dim3(128u, 1u, 1u),
-               0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
-               fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
-               blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
-               fp8_view.fp8_stride_blks, blk_list_stride, num_splits, kBudgetBlks, 0u, inv_sqrt_d);
-    launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
-               split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
-               static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows, nq,
-               nkv, num_splits, kBudgetBlks, 0u);
+
+    if (allow_dec_nvfp4 && fp8_view.k_mid_fp8 != nullptr && fp8_view.k_mid_scale != nullptr &&
+        num_rows <= 16u) {
+      // Wave D4+D5-D: High-occupancy 472-TFLOPS SM121 NVFP4 `K_mean4` decode/verify scorer!
+      // Specializes thread/CTA occupancy by `num_rows` (`4 CTAs/SM` for K<=2, `3` for K<=4, `2` for K<=8).
+      if (num_rows <= 2u) {
+        const std::uint32_t nv_splits = std::max(1u, 192u / std::max(1u, nkv));
+        launch_pdl(minicpmo_smq2_decode_score_nvfp4_r2, dim3(nv_splits, 1u, nkv),
+                   dim3(128u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                   fp8_view.k_mid_fp8, fp8_view.k_mid_scale, scores_h16, d_step_pos, num_rows, nq,
+                   nkv, fp8_view.blk64_stride, kSinkBlks, kLocalBlks, kBudgetBlks, 0u, inv_sqrt_d);
+      } else if (num_rows <= 4u) {
+        const std::uint32_t nv_splits = std::max(1u, 144u / std::max(1u, nkv));
+        launch_pdl(minicpmo_smq2_decode_score_nvfp4_r4, dim3(nv_splits, 1u, nkv),
+                   dim3(128u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                   fp8_view.k_mid_fp8, fp8_view.k_mid_scale, scores_h16, d_step_pos, num_rows, nq,
+                   nkv, fp8_view.blk64_stride, kSinkBlks, kLocalBlks, kBudgetBlks, 0u, inv_sqrt_d);
+      } else if (num_rows <= 8u) {
+        const std::uint32_t nv_splits = std::max(1u, 96u / std::max(1u, nkv));
+        launch_pdl(minicpmo_smq2_decode_score_nvfp4_r8, dim3(nv_splits, 1u, nkv),
+                   dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                   fp8_view.k_mid_fp8, fp8_view.k_mid_scale, scores_h16, d_step_pos, num_rows, nq,
+                   nkv, fp8_view.blk64_stride, kSinkBlks, kLocalBlks, kBudgetBlks, 0u, inv_sqrt_d);
+      } else {
+        const std::uint32_t nv_splits = std::max(1u, 48u / std::max(1u, nkv));
+        launch_pdl(minicpmo_smq2_decode_score_nvfp4, dim3(nv_splits, 1u, nkv), dim3(512u, 1u, 1u),
+                   0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_mid_fp8,
+                   fp8_view.k_mid_scale, scores_h16, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.blk64_stride, kSinkBlks, kLocalBlks, kBudgetBlks, 0u, inv_sqrt_d);
+      }
+      launch_pdl(minicpmo_smq2_decode_select_margin, dim3(1u, nkv, 1u), dim3(512u, 1u, 1u),
+                 sizeof(Smq2DecodeSelSmem), s, scores_h16, blk_lists_scratch, blk_counts_scratch,
+                 blk_mc_weight_scratch, d_step_pos, num_rows, nkv, blk_list_stride, kSinkBlks,
+                 kLocalBlks, kMcBlks, kBudgetBlks, 0u);
+      if (num_rows <= 2u) {
+        const std::uint32_t sp_k = std::clamp(48u / std::max(1u, nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk, dim3(sp_k, 1u, nkv), dim3(128u, 1u, 1u), 0u, s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      } else if (num_rows <= 4u) {
+        const std::uint32_t sp_k = std::clamp(48u / std::max(1u, nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk_mq2, dim3(sp_k, 1u, nkv), dim3(256u, 1u, 1u), 0u, s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      } else {
+        const std::uint32_t p_grps = (num_pairs + 3u) >> 2;
+        const std::uint32_t sp_k = std::clamp(48u / std::max(1u, p_grps * nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk_mq4, dim3(sp_k, p_grps, nkv), dim3(512u, 1u, 1u),
+                   0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      }
+    } else if (allow_mq_decode && num_rows >= 2u && num_rows <= 16u) {
+      launch_pdl(minicpmo_smq2_decode_init, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+                 head_max_i32, d_step_pos, num_rows, nkv, kBudgetBlks, 0u);
+      const std::uint32_t mq_score_splits = std::clamp(96u / std::max(1u, nkv), 1u, max_splits);
+      launch_pdl(minicpmo_q2_decode_score_mq, dim3(mq_score_splits, 1u, nkv), dim3(256u, 1u, 1u),
+                 sizeof(Smq2DecodeScoreMqSmem), s, static_cast<const __nv_bfloat16*>(q_bf16),
+                 fp8_view.k_q2, fp8_view.k_q2_sc, scores_h16, head_max_i32, d_step_pos, num_rows,
+                 nq, nkv, fp8_view.blk64_stride, kBudgetBlks, 0u, inv_sqrt_d);
+      launch_pdl(minicpmo_smq2_decode_select_union, dim3(1u, nkv, 1u), dim3(256u, 1u, 1u),
+                 sizeof(Smq2DecodeSelSmem), s, scores_h16, head_max_i32, blk_lists_scratch,
+                 blk_counts_scratch, blk_mc_weight_scratch, d_step_pos, num_rows, nkv,
+                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, 0u);
+      if (num_rows <= 2u) {
+        const std::uint32_t sp_k = std::clamp(96u / std::max(1u, nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk, dim3(sp_k, 1u, nkv), dim3(128u, 1u, 1u), 0u, s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      } else if (num_rows <= 4u) {
+        const std::uint32_t sp_k = std::clamp(96u / std::max(1u, nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk_mq2, dim3(sp_k, 1u, nkv), dim3(256u, 1u, 1u), 0u, s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      } else {
+        const std::uint32_t p_grps = (num_pairs + 3u) >> 2;
+        const std::uint32_t sp_k = std::clamp(48u / std::max(1u, p_grps * nkv), 1u, max_splits);
+        launch_pdl(minicpmo_smq2_decode_splitk_mq4, dim3(sp_k, p_grps, nkv), dim3(512u, 1u, 1u),
+                   0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                   fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                   fp8_view.fp8_stride_blks, blk_list_stride, sp_k, kBudgetBlks, 0u, inv_sqrt_d);
+        launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                   split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                   static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows,
+                   nq, nkv, sp_k, kBudgetBlks, 0u);
+      }
+    } else {
+      launch_pdl(minicpmo_smq2_decode_init, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+                 head_max_i32, d_step_pos, num_rows, nkv, kBudgetBlks, 0u);
+      launch_pdl(minicpmo_q2_decode_score, dim3(score_splits, num_rows, nkv), dim3(256u, 1u, 1u),
+                 0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
+                 scores_h16, head_max_i32, d_step_pos, num_rows, nq, nkv, fp8_view.blk64_stride,
+                 kBudgetBlks, 0u, inv_sqrt_d);
+      launch_pdl(minicpmo_smq2_decode_select, dim3(num_pairs, nkv, 1u), dim3(256u, 1u, 1u),
+                 sizeof(Smq2DecodeSelSmem), s, scores_h16, head_max_i32, blk_lists_scratch,
+                 blk_counts_scratch, blk_mc_weight_scratch, d_step_pos, num_rows, nkv,
+                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, 0u);
+      launch_pdl(minicpmo_smq2_decode_splitk, dim3(num_splits, num_pairs, nkv), dim3(128u, 1u, 1u),
+                 0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                 fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+                 blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+                 fp8_view.fp8_stride_blks, blk_list_stride, num_splits, kBudgetBlks, 0u, inv_sqrt_d);
+      launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+                 split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+                 static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows, nq,
+                 nkv, num_splits, kBudgetBlks, 0u);
+    }
   } else {
     // Exact full-context Dense FP8 Split-K (zero extra launches, bit-identical to Dense baseline)
     launch_pdl(minicpmo_decode_attn_gqa8_fp8_splitk, dim3(num_splits, num_pairs, nkv),

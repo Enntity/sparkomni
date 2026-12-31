@@ -53,6 +53,13 @@ __device__ __forceinline__ unsigned long long w4_pol_el() {
 #endif
     return p;
 }
+__device__ __forceinline__ unsigned long long w4_pol_en() {
+    unsigned long long p = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
 __device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred, unsigned long long pol) {
     unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

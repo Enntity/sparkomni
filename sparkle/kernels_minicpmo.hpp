@@ -81,7 +81,19 @@ void launch_residual_add_rms_norm_offset(void* hidden_bf16, const void* src_bf16
 void launch_residual_add_rms_norm_offset_quant_fp4(
     void* hidden_bf16, const void* src_bf16, const void* w_bf16, void* normed_bf16_opt,
     std::uint8_t* q_out, std::uint8_t* sf_swz_out, std::uint32_t rows, std::uint32_t dim,
-    float eps, float inv_g_a, void* stream, std::uint8_t* sf_linear_opt = nullptr);
+    float eps, float inv_g_a, void* stream, std::uint8_t* sf_linear_opt = nullptr,
+    const void* shared_gate_w_opt = nullptr, float* shared_gate_scale_out = nullptr,
+    std::uint8_t* normed_fp8_opt = nullptr, float* normed_fp8_sc_opt = nullptr);
+
+/// One-time load-time row-wise BF16 -> FP8 E4M3 quantization (`[rows, cols]` + `[rows]` scales).
+void launch_quant_bf16_to_fp8_rowwise(const void* src_bf16, std::uint8_t* dst_fp8,
+                                      float* dst_row_scales, std::uint32_t rows,
+                                      std::uint32_t cols, void* stream);
+
+/// One-time load-time per-row-s2 BF16 -> NVFP4 quantization (`[rows, cols/2]`, `[rows, cols/16]`, `[rows]`).
+void launch_quant_bf16_to_nvfp4_rowwise(const void* src_bf16, std::uint8_t* dst_q,
+                                        std::uint8_t* dst_s, float* dst_row_s2,
+                                        std::uint32_t rows, std::uint32_t cols, void* stream);
 
 /// Coalesced warp-row BF16 -> NVFP4 + 128x4 swizzled scales (for cuBLASLt W4A4 prefill).
 void launch_quant_fp4_swz_tiled(const void* x_bf16, std::uint8_t* q_out, std::uint8_t* s_swz_out,
@@ -132,16 +144,51 @@ void launch_silu_mul_packed_quant_fp4(const void* gate_up_bf16, std::uint8_t* q_
                                               const std::uint8_t* w_fp4,
                                               const std::uint8_t* w_sf_swz, float alpha,
                                               void* out_bf16, std::uint32_t M, std::uint32_t N,
-                                              std::uint32_t K, void* stream);
+                                              std::uint32_t K, void* stream,
+                                              float beta_in = 0.0f,
+                                              void* tune_out_opt = nullptr);
 
 /// Unified high-speed dense linear dispatch:
 ///   - `M <= 32` & NVFP4: Wave 5E-9 zero-spill `skinny_w4a16_fast` (~238 GB/s)
 ///   - `M > 32`  & NVFP4: pre-quantized `act_fp4/act_sf_swz` -> SM121 cuBLASLt W4A4 (~350+ TFLOPS)
 ///   - BF16 fallback: `bf16_gemv_m32` (`.ca`, M <= 32) or cuBLASLt BF16 GEMM (M > 32)
+/// Wave P6-6 streaming 2-CTA/SM dense W4A4 GEMM (`128x4` swizzled scales, `st.global.cs`).
+void launch_dense_w4a4_streaming_bf16(const std::uint8_t* a_fp4, const std::uint8_t* a_sf_swz,
+                                      float a_g_scale, const Nvfp4LinearView& w, void* out_bf16,
+                                      std::uint32_t M, bool add_resid, void* stream);
+
+/// Wave P6-6 Head-Major INT8-g16 `gdn_qkvz` W4A4 GEMM (`[N/128, M, 128]` int8 + `[N/128, M, 8]` fp16).
+void launch_gdn_qkvz_w4a4_hm_i8(const std::uint8_t* a_fp4, const std::uint8_t* a_sf_swz,
+                                float a_g_scale, const Nvfp4LinearView& w, void* out_q_i8,
+                                void* out_sc_f16, std::uint32_t M, void* stream);
+
+/// Wave P6-7 Exact Head-Major BF16 QKV (`[64, M, 128]`) + INT8-g16 Z (`[32, M, 128]` + `[32, M, 8]` fp16).
+void launch_gdn_qkvz_w4a4_hm_qkv_bf16_z_i8(const std::uint8_t* a_fp4,
+                                           const std::uint8_t* a_sf_swz, float a_g_scale,
+                                           const Nvfp4LinearView& w, void* out_qkv_bf16,
+                                           void* out_z_q_i8, void* out_z_sc_f16, std::uint32_t M,
+                                           std::uint32_t qkv_heads, void* stream);
+
 void launch_dense_linear(const void* a_bf16, const std::uint8_t* a_fp4_opt,
                          const std::uint8_t* a_sf_swz_opt, float a_g_scale,
                          const Nvfp4LinearView& w, void* out_bf16, std::uint32_t M,
-                         std::uint8_t* scratch_fp4, std::uint8_t* scratch_sf_swz, void* stream);
+                         std::uint8_t* scratch_fp4, std::uint8_t* scratch_sf_swz, void* stream,
+                         float beta = 0.0f, void* tune_out_opt = nullptr);
+
+/// Wave D1: Wave-balanced `gdn_o`/`attn_o` (N=2048, K=4096) + fused `hidden += out` + offset RMSNorm (`M <= 16`).
+void launch_dense_o_resid_norm_decode(const void* a_bf16, const Nvfp4LinearView& w,
+                                      void* partials_scratch, void* hidden_inout_bf16,
+                                      const void* norm_w_bf16, void* normed_out_bf16,
+                                      std::uint32_t* done_cnt, std::uint32_t M, float eps,
+                                      void* stream);
+
+/// Wave D5-B: Wave-balanced Split-K fused DSpark `o` (K=2048, SK=2), `down` (K=6144, SK=6),
+/// and `fc` (K=10240, SK=5, no resid) + plain Qwen3 RMSNorm (`w`, NOT `1+w`) for `M <= 16`.
+void launch_dspark_linear_plain_norm_decode(const void* a_bf16, const Nvfp4LinearView& w,
+                                            void* partials_scratch, void* hidden_inout_opt,
+                                            const void* norm_w_bf16, void* normed_out_bf16,
+                                            std::uint32_t* done_cnt, std::uint32_t M, float eps,
+                                            void* stream);
 
 /// Wave 5E-9 fused SwiGLU NVFP4 decode (`M <= 32`): `out = silu(A @ gate^T) * (A @ up^T)`.
 void launch_nvfp4_swiglu_decode(const void* a_bf16, const Nvfp4LinearView& gate_w,
@@ -171,7 +218,17 @@ void launch_lm_head_q2_exact(const void* x_bf16, const std::uint32_t* codes, con
                              bool exact_is_fp8, void* out_bf16, int* row_max_buf,
                              std::uint32_t* cand_count_buf, std::uint32_t* cand_ids_buf,
                              std::uint32_t rows, std::uint32_t N, std::uint32_t K,
-                             std::uint32_t pitch, void* stream);
+                             std::uint32_t pitch, void* stream,
+                             const std::uint32_t* d_suppress_tok = nullptr,
+                             bool per_row_suppress = false);
+
+/// Wave D8-C direct candidate Top-K over `lm_head_q2_exact`'s refined candidates (`<= 2048` L2-hot
+/// logits/row, kills 3 launches + 4-16 MB full-vocab rescan in `topk_fast_max`/`collect`!).
+void launch_lm_head_q2_cand_topk(const void* logits_bf16, const std::uint32_t* cand_count_buf,
+                                 const std::uint32_t* cand_ids_buf, TopKEntry* topk_out,
+                                 std::uint32_t num_rows, std::uint32_t pitch, std::uint32_t k,
+                                 const std::uint32_t* d_suppress_tok, void* stream,
+                                 bool per_row_suppress = false);
 
 /// Multi-row CUDA-graph-safe GPU Top-K over `[num_rows, vocab_size]` BF16 logits.
 /// When `per_row_suppress` is true, `d_suppress_tok[row]` suppresses row `row`; otherwise
@@ -198,7 +255,11 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                         std::uint8_t* out_fp4_opt, std::uint8_t* out_sf_swz_opt, float inv_g_a,
                         std::uint32_t num_tokens, std::uint32_t num_k_heads,
                         std::uint32_t num_v_heads, std::uint32_t hidden_size,
-                        std::uint32_t head_dim, float l2_eps, float norm_eps, void* stream);
+                        std::uint32_t head_dim, float l2_eps, float norm_eps, void* stream,
+                        const std::uint8_t* ba_a_fp4_opt = nullptr,
+                        const std::uint8_t* ba_a_sf_swz_opt = nullptr, float ba_a_g_scale = 1.0f,
+                        const void* qkvz_hm_i8_sc_opt = nullptr,
+                        const void* hm_z_q_opt = nullptr);
 
 void launch_gdn_decode_fused(void* h_state, bool h_is_bf16, float* conv_state,
                              const void* qkv_bf16, const void* conv_w_bf16, const void* ba_in_bf16,
@@ -267,7 +328,8 @@ void launch_attn_qkv_norm_mrope_cache(
     const std::uint32_t* d_step_pos, void* q_out_bf16, void* gate_out_bf16, void* k_cache_bf16,
     void* v_cache_bf16, std::uint32_t num_tokens, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, std::uint32_t rotary_dim, float theta, float eps, void* stream,
-    const AttnFp8BankLayerView* fp8_opt = nullptr);
+    const AttnFp8BankLayerView* fp8_opt = nullptr, std::uint8_t* q_fp8_opt = nullptr,
+    float* q_sc_opt = nullptr);
 
 /// Sync any unquantized BF16 KV tail `[valid_len .. seq_len)` + Q2_g32 / K_mean4 into persistent FP8 bank.
 void launch_attn_sync_fp8_kv(const void* k_cache_bf16, const void* v_cache_bf16,
@@ -284,7 +346,9 @@ void launch_attn_prefill_fp8_tc(
     std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
     float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, void* o_raw_tmp_bf16,
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
-    std::uint32_t head_dim, bool force_dense, void* stream);
+    std::uint32_t head_dim, bool force_dense, void* stream,
+    std::uint32_t gate_tok_stride = 0u, std::uint32_t gate_head_stride = 0u,
+    const std::uint8_t* q_fp8_opt = nullptr, const float* q_sc_opt = nullptr);
 
 /// Exact BF16 FlashAttention-2 prefill (`16Q/2KV/HD=256`) for parity verification / short sequences.
 void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,
@@ -325,6 +389,51 @@ void launch_moe_router_k1_fused(const void* normed_bf16, const void* router_w_bf
                                 float* logits_scratch, std::uint32_t* done_cnt,
                                 std::uint32_t* topk_ids, float* topk_weights, void* stream);
 
+void launch_moe_router_fused_prefill(const void* normed_bf16, const void* router_w_bf16,
+                                     std::uint32_t* topk_ids, float* topk_weights,
+                                     std::uint32_t num_tokens, void* stream);
+
+void launch_moe_router_fused_fp8_prefill(const std::uint8_t* normed_fp8, const float* normed_sc,
+                                         const std::uint8_t* router_w_fp8,
+                                         const float* router_w_sc, std::uint32_t* topk_ids,
+                                         float* topk_weights, std::uint32_t num_tokens,
+                                         void* stream);
+
+void launch_moe_router_fused_nvfp4_prefill(const std::uint8_t* a_fp4, const std::uint8_t* a_sc_lin,
+                                           const std::uint8_t* router_w_q,
+                                           const std::uint8_t* router_w_s,
+                                           const float* router_w_s2, float a_g_scale,
+                                           std::uint32_t* topk_ids, float* topk_weights,
+                                           std::uint32_t num_tokens, void* stream);
+
+/// Wave D3: Single-launch 100% exact BF16 TC Split-K=4 MoE Router (`K=1..16`, E=256, H=2048, top-8).
+void launch_moe_router_bf16_fused(const void* normed_bf16, const void* router_w_bf16,
+                                  float* logits_scratch, std::uint32_t* done_cnt,
+                                  std::uint32_t* topk_ids, float* topk_weights,
+                                  std::uint32_t num_rows, void* stream,
+                                  std::uint32_t* tc3_ws_opt = nullptr,
+                                  bool tc3_has_shared = false);
+
+/// Wave D1: Single-launch fused FP8 MoE Router (`K=1..16`, 256 experts, H=2048, top-8).
+void launch_moe_router_fp8_fused(const void* normed_bf16, const std::uint8_t* router_w_fp8,
+                                 const float* router_w_sc, float* logits_scratch,
+                                 std::uint32_t* done_cnt, std::uint32_t* topk_ids,
+                                 float* topk_weights, std::uint32_t num_rows, void* stream);
+
+bool moe_prefill_uses_int6_g16(std::uint32_t num_tokens, std::uint32_t hidden,
+                               std::uint32_t inter);
+
+void launch_moe_shared_prefill_w4a4_bf16(const std::uint8_t* a_fp4, const std::uint8_t* a_sc_lin,
+                                         float a_g_scale, float act_inv_g,
+                                         const Nvfp4LinearView& sh_gate,
+                                         const Nvfp4LinearView& sh_up,
+                                         const Nvfp4LinearView& sh_down,
+                                         const float* precomp_sh_scale_opt,
+                                         std::uint8_t* act_q_scratch,
+                                         std::uint8_t* act_sc_scratch, void* sh_out_bf16_buf,
+                                         std::uint32_t num_tokens, void* stream,
+                                         bool sh_int8 = false);
+
 void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_ids,
                              const float* topk_weights, const void* shared_out_bf16,
                              const void* shared_gate_w_bf16, const MoeRoutedLayerPtrs& routed,
@@ -343,7 +452,11 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                              void* next_normed_bf16_opt = nullptr,
                              std::uint8_t* next_fp4_q_opt = nullptr,
                              std::uint8_t* next_sf_swz_opt = nullptr, float rms_eps = 1e-6f,
-                             float next_inv_g_a = 16.0f);
+                             float next_inv_g_a = 16.0f,
+                             const float* precomp_sh_scale_opt = nullptr,
+                             bool shared_out_prescaled = false,
+                             bool shared_out_is_int8 = false,
+                             void* wait_event_before_unperm = nullptr);
 
 /// Persistent double-buffered TC3 MoE decode/verify (`K=1..64`, `.ca.L2::256B`, shared expert fused)
 /// + fused top-8 slot blend + `sigmoid(shared_gate)*shared` + residual add + optional DSpark tap
@@ -355,15 +468,26 @@ void launch_moe_decode_tc3_fused(
     void* tc3_act_bf16, void* tc3_slots_bf16, void* shared_out_bf16, void* hidden_inout_bf16,
     void* dspark_tap_out_opt, const void* next_norm_w_opt, void* next_normed_out_opt,
     std::uint32_t num_rows, std::uint32_t top_k, std::uint32_t hidden, float rms_eps,
-    void* stream);
+    void* stream, std::uint32_t dspark_tap_row_stride = 0u, bool plan_already_built = false);
 
 // ── DSpark-15 Drafter (`kernels_dspark.cu`) ──────────────────────────────────
 
 void launch_bf16_residual_add_inplace(void* dst_bf16, const void* src_bf16,
                                       std::uint32_t total_elems, void* stream);
 
+void launch_bf16_residual_add_rms_norm_plain(void* hidden_bf16, const void* src_bf16,
+                                             const void* norm_w_bf16, void* normed_out_bf16,
+                                             std::uint32_t rows, std::uint32_t dim, float eps,
+                                             void* stream);
+
 void launch_dspark_quantize_nvfp4(const void* w_bf16, std::uint8_t* w_q, std::uint8_t* w_s,
                                   float* d_s2_out, std::uint32_t N, std::uint32_t K, void* stream);
+
+void launch_dspark_gather_hot_lm_head_nvfp4(const void* target_lm_head_w,
+                                            const float* target_row_scales, bool target_is_fp8,
+                                            const std::uint32_t* d_hot_ids, std::uint32_t hot_n,
+                                            std::uint32_t hidden_size, std::uint8_t* out_q,
+                                            std::uint8_t* out_s, float* d_s2_out, void* stream);
 
 void launch_dspark_compute_w2_norms(const void* markov_w2_bf16, float* w2_norms_f32,
                                     std::uint32_t vocab_size, std::uint32_t markov_rank,
@@ -393,7 +517,7 @@ struct DsparkCtxLayerPtrs {
 void launch_dspark_ctx_kv_scatter(const void* ctx_kv_bf16, const DsparkCtxLayerPtrs& ptrs,
                                   std::uint32_t rows, std::uint32_t pos0, std::uint32_t ring_cap,
                                   std::uint32_t nkv, std::uint32_t hd, float theta, float eps,
-                                  void* stream);
+                                  void* stream, const std::uint32_t* d_pos0_opt = nullptr);
 
 void launch_dspark_qkv_norm_rope(const void* qkv_bf16, const void* q_norm_w, const void* k_norm_w,
                                  const std::uint32_t* d_pos, void* q_out, void* k_out, void* v_out,

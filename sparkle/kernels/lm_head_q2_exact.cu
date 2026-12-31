@@ -28,8 +28,8 @@
 static constexpr unsigned Q2_CAND_STRIDE = 2048u;
 static constexpr unsigned Q2_BUCKET0_CAP = 512u;
 static constexpr unsigned Q2_BUCKET1_CAP = 1536u;
-static constexpr float Q2_MARGIN_HI = 4.0f;
-static constexpr float Q2_MARGIN_LO = 9.0f;
+static constexpr float Q2_MARGIN_HI = 4.5f;
+static constexpr float Q2_MARGIN_LO = 10.0f;
 
 __device__ __forceinline__ int q2_float_to_ordered(float f) {
     int bits = __float_as_int(f);
@@ -88,9 +88,9 @@ __device__ __forceinline__ uint32_t q2_pack_tile_lane(const uint8_t s_c[16][32],
     return packed;
 }
 
-// Grid: (ceil(N / 16), K / 64, 1), Block: (32, 1, 1).
-// Group-64 affine 2-bit quantizer: halves scale DRAM traffic (60.6 -> 30.3 MiB) while Pass 3
-// exact refinement keeps every top-K logit 100% bit-exact!
+// Grid: (ceil(N / 16), K / 128, 1), Block: (32, 1, 1).
+// Wave D8-C Group-128 affine 2-bit quantizer with 16-byte `uint4`-interleaved codes:
+// halves scale DRAM traffic AGAIN (30.3 -> 15.1 MiB) and emits 512B-coalesced `uint4` loads!
 extern "C" __global__ void lm_head_q2_quantize(
     const __nv_bfloat16* __restrict__ W,
     uint32_t* __restrict__ codes,
@@ -99,24 +99,26 @@ extern "C" __global__ void lm_head_q2_quantize(
     const unsigned K
 ) {
     const unsigned tile = blockIdx.x;
-    const unsigned grp64 = blockIdx.y;
+    const unsigned grp128 = blockIdx.y;
     const unsigned lane = threadIdx.x;
-    const unsigned G64 = K >> 6;
-    const unsigned G32 = K >> 5;
-    if (grp64 >= G64) return;
+    const unsigned G128 = K >> 7;
+    if (grp128 >= G128) return;
 
-    __shared__ uint8_t s_c0[16][32];
-    __shared__ uint8_t s_c1[16][32];
-    const size_t sc_base = ((size_t)tile * G64 + grp64) * 16u;
+    __shared__ uint8_t s_c[4][16][32];
+    const size_t sc_base = ((size_t)tile * G128 + grp128) * 16u;
 
     for (unsigned r = 0u; r < 16u; ++r) {
         const unsigned n = tile * 16u + r;
-        float v0 = 0.0f, v1 = 0.0f;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
         if (n < N) {
-            v0 = __bfloat162float(W[(size_t)n * K + grp64 * 64u + lane]);
-            v1 = __bfloat162float(W[(size_t)n * K + grp64 * 64u + 32u + lane]);
+            const size_t base_k = (size_t)n * K + grp128 * 128u + lane;
+            v0 = __bfloat162float(W[base_k + 0u]);
+            v1 = __bfloat162float(W[base_k + 32u]);
+            v2 = __bfloat162float(W[base_k + 64u]);
+            v3 = __bfloat162float(W[base_k + 96u]);
         }
-        float mn = fminf(v0, v1), mx = fmaxf(v0, v1);
+        float mn = fminf(fminf(v0, v1), fminf(v2, v3));
+        float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, off));
@@ -126,23 +128,27 @@ extern "C" __global__ void lm_head_q2_quantize(
         const float scale = (n < N) ? (span * (1.0f / 3.0f)) : 0.0f;
         const float mn_out = (n < N) ? mn : 0.0f;
         const float inv = (n < N && span > 1e-12f) ? (3.0f / span) : 0.0f;
-        int c0 = __float2int_rn((v0 - mn) * inv);
-        int c1 = __float2int_rn((v1 - mn) * inv);
-        c0 = (n < N) ? (c0 < 0 ? 0 : (c0 > 3 ? 3 : c0)) : 0;
-        c1 = (n < N) ? (c1 < 0 ? 0 : (c1 > 3 ? 3 : c1)) : 0;
-        s_c0[r][lane] = static_cast<uint8_t>(c0);
-        s_c1[r][lane] = static_cast<uint8_t>(c1);
+        auto q2c = [&](float v) -> uint8_t {
+            if (n >= N) return 0u;
+            int c = __float2int_rn((v - mn) * inv);
+            return static_cast<uint8_t>(c < 0 ? 0 : (c > 3 ? 3 : c));
+        };
+        s_c[0][r][lane] = q2c(v0);
+        s_c[1][r][lane] = q2c(v1);
+        s_c[2][r][lane] = q2c(v2);
+        s_c[3][r][lane] = q2c(v3);
         if (lane == 0u) {
             scales[sc_base + r] = __floats2half2_rn(scale, mn_out);
         }
     }
     __syncwarp();
-    codes[((size_t)tile * G32 + grp64 * 2u + 0u) * 32u + lane] = q2_pack_tile_lane(s_c0, lane);
-    codes[((size_t)tile * G32 + grp64 * 2u + 1u) * 32u + lane] = q2_pack_tile_lane(s_c1, lane);
+    const uint4 w4 = make_uint4(q2_pack_tile_lane(s_c[0], lane), q2_pack_tile_lane(s_c[1], lane),
+                                q2_pack_tile_lane(s_c[2], lane), q2_pack_tile_lane(s_c[3], lane));
+    reinterpret_cast<uint4*>(codes)[((size_t)tile * G128 + grp128) * 32u + lane] = w4;
 }
 
-// Grid: (ceil(N / 16), K / 64, 1), Block: (32, 1, 1).
-// Same Group-64 TC layout from per-row FP8 E4M3 `W_fp8` + `row_scales`.
+// Grid: (ceil(N / 16), K / 128, 1), Block: (32, 1, 1).
+// Same Group-128 `uint4` TC layout from per-row FP8 E4M3 `W_fp8` + `row_scales`.
 extern "C" __global__ void lm_head_q2_quantize_fp8(
     const unsigned char* __restrict__ W_fp8,
     const float* __restrict__ row_scales,
@@ -152,29 +158,27 @@ extern "C" __global__ void lm_head_q2_quantize_fp8(
     const unsigned K
 ) {
     const unsigned tile = blockIdx.x;
-    const unsigned grp64 = blockIdx.y;
+    const unsigned grp128 = blockIdx.y;
     const unsigned lane = threadIdx.x;
-    const unsigned G64 = K >> 6;
-    const unsigned G32 = K >> 5;
-    if (grp64 >= G64) return;
+    const unsigned G128 = K >> 7;
+    if (grp128 >= G128) return;
 
-    __shared__ uint8_t s_c0[16][32];
-    __shared__ uint8_t s_c1[16][32];
-    const size_t sc_base = ((size_t)tile * G64 + grp64) * 16u;
+    __shared__ uint8_t s_c[4][16][32];
+    const size_t sc_base = ((size_t)tile * G128 + grp128) * 16u;
 
     for (unsigned r = 0u; r < 16u; ++r) {
         const unsigned n = tile * 16u + r;
-        float v0 = 0.0f, v1 = 0.0f;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
         if (n < N) {
             const float sc = row_scales ? row_scales[n] : 1.0f;
-            const __nv_fp8_e4m3 q0 =
-                *reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + (size_t)n * K + grp64 * 64u + lane);
-            const __nv_fp8_e4m3 q1 =
-                *reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + (size_t)n * K + grp64 * 64u + 32u + lane);
-            v0 = static_cast<float>(q0) * sc;
-            v1 = static_cast<float>(q1) * sc;
+            const size_t base_k = (size_t)n * K + grp128 * 128u + lane;
+            v0 = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + base_k + 0u)) * sc;
+            v1 = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + base_k + 32u)) * sc;
+            v2 = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + base_k + 64u)) * sc;
+            v3 = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(W_fp8 + base_k + 96u)) * sc;
         }
-        float mn = fminf(v0, v1), mx = fmaxf(v0, v1);
+        float mn = fminf(fminf(v0, v1), fminf(v2, v3));
+        float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, off));
@@ -184,19 +188,23 @@ extern "C" __global__ void lm_head_q2_quantize_fp8(
         const float scale = (n < N) ? (span * (1.0f / 3.0f)) : 0.0f;
         const float mn_out = (n < N) ? mn : 0.0f;
         const float inv = (n < N && span > 1e-12f) ? (3.0f / span) : 0.0f;
-        int c0 = __float2int_rn((v0 - mn) * inv);
-        int c1 = __float2int_rn((v1 - mn) * inv);
-        c0 = (n < N) ? (c0 < 0 ? 0 : (c0 > 3 ? 3 : c0)) : 0;
-        c1 = (n < N) ? (c1 < 0 ? 0 : (c1 > 3 ? 3 : c1)) : 0;
-        s_c0[r][lane] = static_cast<uint8_t>(c0);
-        s_c1[r][lane] = static_cast<uint8_t>(c1);
+        auto q2c = [&](float v) -> uint8_t {
+            if (n >= N) return 0u;
+            int c = __float2int_rn((v - mn) * inv);
+            return static_cast<uint8_t>(c < 0 ? 0 : (c > 3 ? 3 : c));
+        };
+        s_c[0][r][lane] = q2c(v0);
+        s_c[1][r][lane] = q2c(v1);
+        s_c[2][r][lane] = q2c(v2);
+        s_c[3][r][lane] = q2c(v3);
         if (lane == 0u) {
             scales[sc_base + r] = __floats2half2_rn(scale, mn_out);
         }
     }
     __syncwarp();
-    codes[((size_t)tile * G32 + grp64 * 2u + 0u) * 32u + lane] = q2_pack_tile_lane(s_c0, lane);
-    codes[((size_t)tile * G32 + grp64 * 2u + 1u) * 32u + lane] = q2_pack_tile_lane(s_c1, lane);
+    const uint4 w4 = make_uint4(q2_pack_tile_lane(s_c[0], lane), q2_pack_tile_lane(s_c[1], lane),
+                                q2_pack_tile_lane(s_c[2], lane), q2_pack_tile_lane(s_c[3], lane));
+    reinterpret_cast<uint4*>(codes)[((size_t)tile * G128 + grp128) * 32u + lane] = w4;
 }
 
 // Grid: (1, 1, 1), Block: (64, 1, 1).
@@ -228,7 +236,8 @@ __device__ __forceinline__ uint32_t q2_ld_ca32(const void* p) {
     return v;
 }
 
-// FP16 tensor-core Q2 screening body for NT in {1, 2} (rows <= 8*NT).
+// FP16 tensor-core Q2 screening body for NT in {1, 2, 4} (rows <= 8*NT).
+// Wave D8-C: Group-128 scales (-15.9 MB DRAM) + 16B `uint4` coalesced code loads + 1-ahead prefetch!
 // Grid: (ceil(NTILES / 8), 1, 1), Block: (256, 1, 1) -> 128 vocab rows / CTA.
 template <unsigned NT>
 __device__ __forceinline__ void lm_head_q2_screen_tc(
@@ -240,7 +249,9 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     const unsigned rows,
     const unsigned N,
     const unsigned K,
-    const unsigned pitch
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok = nullptr,
+    const bool per_row_suppress = false
 ) {
     constexpr unsigned RCAP = NT * 8u;
     constexpr unsigned XSTRIDE = 520u;  // 512 + 8 padding -> zero SMEM bank conflicts
@@ -254,7 +265,7 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     const unsigned q = lane & 3u;
     const unsigned tile = blockIdx.x * 8u + warp;
     const unsigned ntiles = (N + 15u) >> 4;
-    const unsigned G = K >> 5;
+    const unsigned G128 = K >> 7;
     const unsigned n_steps = K >> 9;  // K / 512
 
     float acc[NT][4];
@@ -263,10 +274,11 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
         acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     }
 
+    const uint4* codes_u4 = reinterpret_cast<const uint4*>(codes);
     const unsigned total_u4 = RCAP * 64u;  // 8 BF16s per uint4 x 64 = 512
     for (unsigned step = 0u; step < n_steps; ++step) {
         const unsigned k0 = step * 512u;
-        const unsigned g0 = step * 16u;
+        const unsigned g128_0 = step * 4u;
         for (unsigned idx = tid; idx < total_u4; idx += 256u) {
             const unsigned rr = idx >> 6;
             const unsigned c8 = idx & 63u;
@@ -286,22 +298,30 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
         __syncthreads();
 
         if (tile < ntiles) {
-            const unsigned G64 = G >> 1;
-            const uint32_t* c_ptr = codes + ((size_t)tile * G + g0) * 32u + lane;
-            const __half2* s_ptr = scales + ((size_t)tile * G64 + (g0 >> 1)) * 16u;
+            const uint4* c_ptr = codes_u4 + ((size_t)tile * G128 + g128_0) * 32u + lane;
+            const __half2* s_ptr = scales + ((size_t)tile * G128 + g128_0) * 16u;
+            uint4 cur_w = q2_ld_ca16(c_ptr);
+            __half2 cur_s0 = __ldg(s_ptr + g);
+            __half2 cur_s1 = __ldg(s_ptr + g + 8u);
             #pragma unroll
-            for (unsigned lg64 = 0u; lg64 < 8u; ++lg64) {
-                const __half2 s0 = __ldg(s_ptr + (size_t)lg64 * 16u + g);
-                const __half2 s1 = __ldg(s_ptr + (size_t)lg64 * 16u + g + 8u);
-                const __half2 sc0 = __low2half2(s0);
-                const __half2 mn0 = __high2half2(s0);
-                const __half2 sc1 = __low2half2(s1);
-                const __half2 mn1 = __high2half2(s1);
+            for (unsigned lg128 = 0u; lg128 < 4u; ++lg128) {
+                uint4 nxt_w{};
+                __half2 nxt_s0{}, nxt_s1{};
+                if (lg128 + 1u < 4u) {
+                    nxt_w = q2_ld_ca16(c_ptr + (size_t)(lg128 + 1u) * 32u);
+                    nxt_s0 = __ldg(s_ptr + (size_t)(lg128 + 1u) * 16u + g);
+                    nxt_s1 = __ldg(s_ptr + (size_t)(lg128 + 1u) * 16u + g + 8u);
+                }
+                const __half2 sc0 = __low2half2(cur_s0);
+                const __half2 mn0 = __high2half2(cur_s0);
+                const __half2 sc1 = __low2half2(cur_s1);
+                const __half2 mn1 = __high2half2(cur_s1);
+                const uint32_t ws[4] = {cur_w.x, cur_w.y, cur_w.z, cur_w.w};
 
                 #pragma unroll
-                for (unsigned sub32 = 0u; sub32 < 2u; ++sub32) {
-                    const unsigned lg = lg64 * 2u + sub32;
-                    const uint32_t w = q2_ld_ca32(c_ptr + (size_t)lg * 32u);
+                for (unsigned sub32 = 0u; sub32 < 4u; ++sub32) {
+                    const uint32_t w = ws[sub32];
+                    const unsigned lg = lg128 * 4u + sub32;
                     #pragma unroll
                     for (unsigned half_k = 0u; half_k < 2u; ++half_k) {
                         const unsigned wh = (half_k == 0u) ? w : (w >> 16u);
@@ -320,6 +340,9 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
                         }
                     }
                 }
+                cur_w = nxt_w;
+                cur_s0 = nxt_s0;
+                cur_s1 = nxt_s1;
             }
         }
         __syncthreads();
@@ -331,25 +354,33 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     for (unsigned nt = 0u; nt < NT; ++nt) {
         const unsigned r0 = nt * 8u + 2u * q;
         const unsigned r1 = r0 + 1u;
+        const unsigned sup0 = (d_suppress_tok != nullptr)
+            ? (per_row_suppress ? (r0 < rows ? d_suppress_tok[r0] : 0xFFFFFFFFu)
+                                : (r0 == 0u ? d_suppress_tok[0] : 0xFFFFFFFFu))
+            : 0xFFFFFFFFu;
+        const unsigned sup1 = (d_suppress_tok != nullptr)
+            ? (per_row_suppress ? (r1 < rows ? d_suppress_tok[r1] : 0xFFFFFFFFu)
+                                : (r1 == 0u ? d_suppress_tok[0] : 0xFFFFFFFFu))
+            : 0xFFFFFFFFu;
         float m0 = -1e30f, m1 = -1e30f;
         if (n0 < N) {
             if (r0 < rows) {
                 out[(size_t)r0 * pitch + n0] = __float2bfloat16(acc[nt][0]);
-                m0 = fmaxf(m0, acc[nt][0]);
+                if (n0 != sup0) m0 = fmaxf(m0, acc[nt][0]);
             }
             if (r1 < rows) {
                 out[(size_t)r1 * pitch + n0] = __float2bfloat16(acc[nt][1]);
-                m1 = fmaxf(m1, acc[nt][1]);
+                if (n0 != sup1) m1 = fmaxf(m1, acc[nt][1]);
             }
         }
         if (n1 < N) {
             if (r0 < rows) {
                 out[(size_t)r0 * pitch + n1] = __float2bfloat16(acc[nt][2]);
-                m0 = fmaxf(m0, acc[nt][2]);
+                if (n1 != sup0) m0 = fmaxf(m0, acc[nt][2]);
             }
             if (r1 < rows) {
                 out[(size_t)r1 * pitch + n1] = __float2bfloat16(acc[nt][3]);
-                m1 = fmaxf(m1, acc[nt][3]);
+                if (n1 != sup1) m1 = fmaxf(m1, acc[nt][3]);
             }
         }
         // Reduce across g = 0..7 (lane bits 2..4 -> XOR masks 4, 8, 16) keeping q fixed.
@@ -372,6 +403,214 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) lm_head_q2_screen_m8(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned K,
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
+) {
+    atlas_pdl_enter();
+    lm_head_q2_screen_tc<1>(X, codes, scales, out, row_max, rows, N, K, pitch,
+                            d_suppress_tok, per_row_suppress != 0u);
+}
+
+// Wave D10-3: Persistent Grid(96) (2 CTAs/SM across GB10's 48 SMs) K=2048 Q2 Screen!
+// Loads X[rows<=8, 2048] ONCE into s_x[8][2056] (32.9 KB), ZERO CTA barriers across all 9,496
+// tiles, uninterrupted 1-ahead uint4 prefetch across all 16 G128 groups, coalesced 32B stores
+// via 512B warp-staging s_out, and 12x fewer L2 row_max atomics (96 vs 1,187)!
+extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen_m8_k2048(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
+) {
+    atlas_pdl_enter();
+    constexpr unsigned K = 2048u;
+    constexpr unsigned G128 = K >> 7;     // 16
+    constexpr unsigned XSTRIDE = 2056u;   // +8 padding -> 0 SMEM bank conflicts, 16B aligned
+    __shared__ __align__(16) __half s_x[8][XSTRIDE];
+    __shared__ __align__(16) __nv_bfloat16 s_out[8][2][16];
+    __shared__ float s_bmax[8][8];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned g = lane >> 2;
+    const unsigned q = lane & 3u;
+
+    // Load ALL K=2048 of X[0..rows-1] ONCE into SMEM (2048/8 = 256 uint4s/row -> 8 per thread max)
+    const unsigned total_u4 = 8u * 256u;
+    for (unsigned idx = tid; idx < total_u4; idx += 256u) {
+        const unsigned rr = idx >> 8;
+        const unsigned c8 = idx & 255u;
+        uint4 dst_h = make_uint4(0u, 0u, 0u, 0u);
+        if (rr < rows) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(X + (size_t)rr * K + c8 * 8u);
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            __half2* hb = reinterpret_cast<__half2*>(&dst_h);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float2 f = __bfloat1622float2(xb[m]);
+                hb[m] = __floats2half2_rn(f.x, f.y);
+            }
+        }
+        *reinterpret_cast<uint4*>(&s_x[rr][c8 * 8u]) = dst_h;
+    }
+    __syncthreads();
+
+    const unsigned r0_lane = 2u * q;
+    const unsigned r1_lane = r0_lane + 1u;
+    const unsigned sup0 = (d_suppress_tok != nullptr)
+        ? (per_row_suppress ? (r0_lane < rows ? d_suppress_tok[r0_lane] : 0xFFFFFFFFu)
+                            : (r0_lane == 0u ? d_suppress_tok[0] : 0xFFFFFFFFu))
+        : 0xFFFFFFFFu;
+    const unsigned sup1 = (d_suppress_tok != nullptr)
+        ? (per_row_suppress ? (r1_lane < rows ? d_suppress_tok[r1_lane] : 0xFFFFFFFFu)
+                            : (r1_lane == 0u ? d_suppress_tok[0] : 0xFFFFFFFFu))
+        : 0xFFFFFFFFu;
+
+    float m0 = -1e30f, m1 = -1e30f;
+    const unsigned ntiles = (N + 15u) >> 4;
+    const unsigned tile_stride = gridDim.x * 8u;
+    const uint4* codes_u4 = reinterpret_cast<const uint4*>(codes);
+
+    for (unsigned tile = blockIdx.x * 8u + warp; tile < ntiles; tile += tile_stride) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const uint4* c_ptr = codes_u4 + (size_t)tile * G128 * 32u + lane;
+        const __half2* s_ptr = scales + (size_t)tile * G128 * 16u;
+
+        uint4 cur_w = q2_ld_ca16(c_ptr);
+        __half2 cur_s0 = __ldg(s_ptr + g);
+        __half2 cur_s1 = __ldg(s_ptr + g + 8u);
+
+        #pragma unroll 4
+        for (unsigned lg128 = 0u; lg128 < G128; ++lg128) {
+            uint4 nxt_w{};
+            __half2 nxt_s0{}, nxt_s1{};
+            if (lg128 + 1u < G128) {
+                nxt_w = q2_ld_ca16(c_ptr + (size_t)(lg128 + 1u) * 32u);
+                nxt_s0 = __ldg(s_ptr + (size_t)(lg128 + 1u) * 16u + g);
+                nxt_s1 = __ldg(s_ptr + (size_t)(lg128 + 1u) * 16u + g + 8u);
+            }
+            const __half2 sc0 = __low2half2(cur_s0);
+            const __half2 mn0 = __high2half2(cur_s0);
+            const __half2 sc1 = __low2half2(cur_s1);
+            const __half2 mn1 = __high2half2(cur_s1);
+            const uint32_t ws[4] = {cur_w.x, cur_w.y, cur_w.z, cur_w.w};
+
+            #pragma unroll
+            for (unsigned sub32 = 0u; sub32 < 4u; ++sub32) {
+                const uint32_t w = ws[sub32];
+                const unsigned ks_base = (lg128 * 4u + sub32) * 32u + 2u * q;
+                #pragma unroll
+                for (unsigned half_k = 0u; half_k < 2u; ++half_k) {
+                    const unsigned wh = (half_k == 0u) ? w : (w >> 16u);
+                    const unsigned a[4] = {
+                        q2_deq2(wh & 0xFu, sc0, mn0),
+                        q2_deq2((wh >> 4u) & 0xFu, sc1, mn1),
+                        q2_deq2((wh >> 8u) & 0xFu, sc0, mn0),
+                        q2_deq2((wh >> 12u) & 0xFu, sc1, mn1),
+                    };
+                    const unsigned ks = ks_base + half_k * 16u;
+                    const unsigned b0 = *reinterpret_cast<const unsigned*>(&s_x[g][ks]);
+                    const unsigned b1 = *reinterpret_cast<const unsigned*>(&s_x[g][ks + 8u]);
+                    q2_mma_f16(acc, a, b0, b1);
+                }
+            }
+            cur_w = nxt_w;
+            cur_s0 = nxt_s0;
+            cur_s1 = nxt_s1;
+        }
+
+        // Track running per-row max across ALL tiles owned by this warp!
+        const unsigned col_base = tile * 16u;
+        const unsigned n0 = col_base + g;
+        const unsigned n1 = n0 + 8u;
+        if (n0 < N) {
+            if (r0_lane < rows && n0 != sup0) m0 = fmaxf(m0, acc[0]);
+            if (r1_lane < rows && n0 != sup1) m1 = fmaxf(m1, acc[1]);
+        }
+        if (n1 < N) {
+            if (r0_lane < rows && n1 != sup0) m0 = fmaxf(m0, acc[2]);
+            if (r1_lane < rows && n1 != sup1) m1 = fmaxf(m1, acc[3]);
+        }
+
+        // 100% coalesced 32B/row stores via 512B warp-staging s_out (zero scatter!)
+        #pragma unroll
+        for (unsigned pair = 0u; pair < 4u; ++pair) {
+            const unsigned pr0 = 2u * pair;
+            const unsigned pr1 = pr0 + 1u;
+            if (pr0 >= rows) break;
+            if (q == pair) {
+                s_out[warp][0][g] = __float2bfloat16(acc[0]);
+                s_out[warp][0][g + 8u] = __float2bfloat16(acc[2]);
+                if (pr1 < rows) {
+                    s_out[warp][1][g] = __float2bfloat16(acc[1]);
+                    s_out[warp][1][g + 8u] = __float2bfloat16(acc[3]);
+                }
+            }
+            __syncwarp();
+            if (lane < 16u) {
+                const unsigned col = col_base + lane;
+                if (col < N) out[(size_t)pr0 * pitch + col] = s_out[warp][0][lane];
+            } else if (pr1 < rows) {
+                const unsigned col = col_base + (lane - 16u);
+                if (col < N) out[(size_t)pr1 * pitch + col] = s_out[warp][1][lane - 16u];
+            }
+            __syncwarp();
+        }
+    }
+
+    // Single CTA-end max reduction + atomicMax (96 atomics total vs 1,187!)
+    #pragma unroll
+    for (unsigned off = 4u; off <= 16u; off <<= 1) {
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, off));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, off));
+    }
+    if (g == 0u) {
+        s_bmax[r0_lane][warp] = m0;
+        s_bmax[r1_lane][warp] = m1;
+    }
+    __syncthreads();
+    if (tid < rows) {
+        float bmax = -1e30f;
+        #pragma unroll
+        for (unsigned w = 0u; w < 8u; ++w) bmax = fmaxf(bmax, s_bmax[tid][w]);
+        atomicMax(&row_max[tid], q2_float_to_ordered(bmax));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen_m16(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned K,
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
+) {
+    atlas_pdl_enter();
+    lm_head_q2_screen_tc<2>(X, codes, scales, out, row_max, rows, N, K, pitch,
+                            d_suppress_tok, per_row_suppress != 0u);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen(
     const __nv_bfloat16* __restrict__ X,
     const uint32_t* __restrict__ codes,
@@ -381,13 +620,17 @@ extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen(
     const unsigned rows,
     const unsigned N,
     const unsigned K,
-    const unsigned pitch
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
 ) {
     atlas_pdl_enter();
     if (rows <= 8u) {
-        lm_head_q2_screen_tc<1>(X, codes, scales, out, row_max, rows, N, K, pitch);
+        lm_head_q2_screen_tc<1>(X, codes, scales, out, row_max, rows, N, K, pitch,
+                                d_suppress_tok, per_row_suppress != 0u);
     } else {
-        lm_head_q2_screen_tc<2>(X, codes, scales, out, row_max, rows, N, K, pitch);
+        lm_head_q2_screen_tc<2>(X, codes, scales, out, row_max, rows, N, K, pitch,
+                                d_suppress_tok, per_row_suppress != 0u);
     }
 }
 
@@ -400,10 +643,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen_m32(
     const unsigned rows,
     const unsigned N,
     const unsigned K,
-    const unsigned pitch
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
 ) {
     atlas_pdl_enter();
-    lm_head_q2_screen_tc<4>(X, codes, scales, out, row_max, rows, N, K, pitch);
+    lm_head_q2_screen_tc<4>(X, codes, scales, out, row_max, rows, N, K, pitch,
+                            d_suppress_tok, per_row_suppress != 0u);
 }
 
 // Grid: (ceil(N / 2048), rows, 1), Block: (256, 1, 1).
@@ -413,19 +659,25 @@ extern "C" __global__ void lm_head_q2_filter(
     unsigned* __restrict__ cand_count,
     unsigned* __restrict__ cand_ids,
     const unsigned N,
-    const unsigned pitch
+    const unsigned pitch,
+    const unsigned* __restrict__ d_suppress_tok,
+    const unsigned per_row_suppress
 ) {
     atlas_pdl_enter();
     const unsigned r = blockIdx.y;
     const unsigned base = blockIdx.x * 2048u + threadIdx.x * 8u;
     if (base >= N) return;
 
+    const unsigned suppress = (d_suppress_tok != nullptr)
+        ? (per_row_suppress ? d_suppress_tok[r] : (r == 0u ? d_suppress_tok[0] : 0xFFFFFFFFu))
+        : 0xFFFFFFFFu;
     const float mx = q2_ordered_to_float(row_max[r]);
     const float t_hi = mx - Q2_MARGIN_HI;
     const float t_lo = mx - Q2_MARGIN_LO;
     const __nv_bfloat16* row_ptr = out + (size_t)r * pitch;
 
     auto check = [&](unsigned n, float v) {
+        if (n == suppress) return;
         if (v >= t_hi) {
             const unsigned idx = atomicAdd(&cand_count[2u * r], 1u);
             if (idx < Q2_BUCKET0_CAP) cand_ids[(size_t)r * Q2_CAND_STRIDE + idx] = n;

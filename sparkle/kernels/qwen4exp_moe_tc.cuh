@@ -23,10 +23,9 @@ __device__ __forceinline__ unsigned tc_bf16x2(float lo, float hi) {
     return d;
 }
 
-// The thread's 8 weights of a k32 block (packed word q, scale byte e) as the
+// The thread's 8 weights of a k32 block (packed word q, pre-scaled d = dec(e) * 16384.0f) as the
 // 4 BF16 pairs (i, i + 4), i < 4: lut * dec(e), exact.
-__device__ __forceinline__ void tc_b8(unsigned q, unsigned char e, unsigned (&b)[4]) {
-    const float d = c8_dec_e4m3(e) * 16384.0f;  // * 2^14 undoes the f16 trick's scale
+__device__ __forceinline__ void tc_b8_scaled(unsigned q, float d, unsigned (&b)[4]) {
 #pragma unroll
     for (unsigned s = 0; s < 16; s += 4) {
         const unsigned a = s <= 9 ? q << (9 - s) : q >> (s - 9);
@@ -34,6 +33,10 @@ __device__ __forceinline__ void tc_b8(unsigned q, unsigned char e, unsigned (&b)
         const __half2 h = *(const __half2*)&x;
         b[s / 4] = tc_bf16x2(__low2float(h) * d, __high2float(h) * d);
     }
+}
+
+__device__ __forceinline__ void tc_b8(unsigned q, unsigned char e, unsigned (&b)[4]) {
+    tc_b8_scaled(q, c8_dec_e4m3(e) * 16384.0f, b);
 }
 
 // A pairs for one row of a k32 block from its 8 BF16 at k = kb + 8t + i.
@@ -46,12 +49,25 @@ __device__ __forceinline__ void tc_a8(uint4 w, unsigned (&a)[4]) {
 
 // One k32 block of an n8 tile: the thread's packed word q and scale byte e
 // (row g of the tile), A pairs of rows g and g + 8.
-__device__ __forceinline__ void tc_block(float (&acc)[4], unsigned q, unsigned char e,
-                                         const unsigned (&a)[4], const unsigned (&a8)[4]) {
+__device__ __forceinline__ void tc_block_scaled(float (&acc)[4], unsigned q, float d,
+                                                const unsigned (&a)[4], const unsigned (&a8)[4]) {
     unsigned b[4];
-    tc_b8(q, e, b);
+    tc_b8_scaled(q, d, b);
     tc_mma(acc, a[0], a8[0], a[1], a8[1], b[0], b[1]);
     tc_mma(acc, a[2], a8[2], a[3], a8[3], b[2], b[3]);
+}
+
+__device__ __forceinline__ void tc_block_scaled_m8(float (&acc)[4], unsigned q, float d,
+                                                   const unsigned (&a)[4]) {
+    unsigned b[4];
+    tc_b8_scaled(q, d, b);
+    tc_mma(acc, a[0], 0u, a[1], 0u, b[0], b[1]);
+    tc_mma(acc, a[2], 0u, a[3], 0u, b[2], b[3]);
+}
+
+__device__ __forceinline__ void tc_block(float (&acc)[4], unsigned q, unsigned char e,
+                                         const unsigned (&a)[4], const unsigned (&a8)[4]) {
+    tc_block_scaled(acc, q, c8_dec_e4m3(e) * 16384.0f, a, a8);
 }
 
 // ── B straight to registers, 16 bytes a thread a k128 super-block ──

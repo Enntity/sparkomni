@@ -6,14 +6,47 @@ All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
 `minicpmo_bench` and `sparkomni-server` against `openbmb/MiniCPM-o-5_5`
 (`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
-## 2026-12-31 (`v0.3.0`) — Stratified Multipole Q2 FlashAttention-2 (`SMQ2-8`) Default
+## 2026-12-31 (`v0.4.0`) — 20K Prefill & Roofline SM121 Decode Across 262K
 
-SparkOmni `v0.3.0` retires the legacy lossy 64-token bounding-box Sparse-4K mode and
-makes **Stratified Multipole Q2 FlashAttention-2 (`SMQ2-8`, `attention_mode=smq2_fp8`)**
-the default across all 262,144 tokens, alongside fixing 3 shared-memory WAR hazards in
-`kernels_moe.cu` so repeated Dense FP8 runs are bit-identical (`KL = 0.000000`).
+SparkOmni `v0.4.0` pushes GB10 SM121 close to hardware memory and tensor-core roofline across
+the full `1K → 262,144` context curve with **zero accuracy regression** (`6/6` 262K NIAH,
+`7/9` 64K QGate `SMQ2-8` vs `6/9` Dense baseline, `KL = 0.0599` vs original pre-FMA Dense
+reference, `0.000000` repeat delta, 100% cross-process determinism):
 
-**How `SMQ2-8` preserves Dense-grade accuracy at 3.05× prefill and 1.70× decode speedup:**
+- **20K-Class Prefill (`17.5K` sustained across all `262K` = `15.0 s`, `2.06×` faster than `v0.3.0`):**
+  Mega-fused DV=128 GDN prefill (`gdn_chunk_tc_dv128.cu`: conv1d + WY TC + gated RMSNorm +
+  swizzled NVFP4 output in one launch), SM121 W4A4 MoE prefill (`moe_prefill_w4a4.cu`), NVFP4
+  block-scaled cuBLASLt GEMMs (`--fmad=true` `IEEE_CUDA`), and faster `SMQ2-8` / Dense FP8
+  FlashAttention-2 (even 100% Exact Dense FP8 prefill jumps `+82%` to `5,081 tok/s` at 262K!).
+- **Roofline Decode & Verify (`125.6 → 99.8 tok/s` `K=1` across 262K; up to `202.4 tok/s` `DSpark-15`):**
+  - Direct Split-K=1 double-buffered `o_proj` + in-place residual add (`22.8 us`, zero FP32 partials) + `1.34 us` L2-hot offset RMSNorm
+  - Wave-balanced 48-CTA single-launch BF16 router + parallel 4-warp softmax + top-8 + TC3 plan (exact 1 CTA/SM, zero wave tail)
+  - `SMALL_M` (`M <= 8`) MoE TC3 specialization (`144` CTAs, `5.1 KB` SMEM, 2-item batched claims, hardware FP8×2 scale decode, `STACK:0`)
+  - Zero-spill 256-thread BF16 GDN verify/decode (`18.7 us`, `STACK:0`)
+  - Group-128 `uint4` persistent `lm_head_q2_screen_m8_k2048` (`95%` DRAM peak across 248K vocab) + 1-CTA-per-row `cand_topk`
+  - Confidence-guided early exit in `DSpark-15`'s cooperative L2 FP8 Markov kernel + `M > 8` cliff-aware `choose_verify_k`
+- **Live GB10 Power & Clocks:** `nvidia-smi` telemetry during the RC suite recorded **`93.36 W` peak / `72.85 W` avg active** (`105.40 W` peak board under unlocked `sparkgov`), **`2,600–2,606 MHz` SM clock**, max **`77°C`**, zero thermal throttling.
+
+### Full 1K → 262,144 (`256K`) Context Curve (`chunk=16384`, 32-tok `K=1` Decode)
+
+Command: `./minicpmo_bench --pack ~/models/minicpmo-5.5-nvfp4.sparkle --mode ctx256k --max-ctx 262144 --chunk 16384`
+Startup telemetry: `Loaded in 5189.4 ms (weights 21.47 GiB, KV 16.08 GiB across 8 banks, scratch 2339.1 MiB, Attn=SMQ2-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON)`.
+
+| Context Length | Default `SMQ2-8` Prefill | Default `SMQ2-8` Decode (`K=1`) | Exact Dense FP8 Prefill | Exact Dense FP8 Decode (`K=1`) | BF16 Baseline Decode |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 *(cold)* | 110.8 ms (**9,238 tok/s**) | **123.28 tok/s** *(8.11 ms/tok)* | 105.9 ms (9,674 tok/s) | **125.58 tok/s** *(7.96 ms/tok)* | 114.5 tok/s |
+| 4,096 | 226.8 ms (**18,057 tok/s**) | **120.79 tok/s** *(8.28 ms/tok)* | 223.5 ms (18,323 tok/s) | 121.36 tok/s *(8.24 ms/tok)* | 109.2 tok/s |
+| 8,192 | 405.8 ms (**20,188 tok/s**, cold peak **20,300**) | **115.11 tok/s** *(8.69 ms/tok)* | 408.4 ms (20,058 tok/s) | 118.56 tok/s *(8.43 ms/tok)* | 103.4 tok/s |
+| 16,384 | 819.3 ms (**19,996 tok/s**, cold peak **20,112**) | **113.64 tok/s** *(8.80 ms/tok)* | 815.0 ms (20,102 tok/s) | 113.71 tok/s *(8.79 ms/tok)* | 95.8 tok/s |
+| 32,768 | 1,695.7 ms (**19,325 tok/s**, **1.14×**) | **113.53 tok/s** *(8.81 ms/tok, **1.10×**)* | 1,939.7 ms (16,893 tok/s) | 103.16 tok/s *(9.69 ms/tok)* | 84.8 tok/s |
+| 65,536 | 3,489.8 ms (**18,780 tok/s**, **1.46×**) | **110.13 tok/s** *(9.08 ms/tok, **1.22×**)* | 5,106.1 ms (12,835 tok/s) | 90.26 tok/s *(11.08 ms/tok)* | 67.2 tok/s |
+| 131,072 | 7,137.4 ms (**18,364 tok/s**, **2.16×**) | **106.32 tok/s** *(9.41 ms/tok, **1.51×**)* | 15,383.3 ms (8,520 tok/s) | 70.57 tok/s *(14.17 ms/tok)* | 48.0 tok/s |
+| **262,080 (`256K`)** | 14,989.9 ms (**17,484 tok/s**, **3.44×**) | **99.02 tok/s** *(10.10 ms/tok, **1.97×**)* | 51,577.3 ms (5,081 tok/s) | 50.25 tok/s *(19.90 ms/tok)* | 31.5 tok/s |
+| Warm Hit @262K (+16 tok) | 39.68 ms | **99.84 tok/s** (**1.93× Dense · 3.17× BF16**) | 218.44 ms | 51.71 tok/s *(1.64× BF16)* | 31.5 tok/s |
+
+### 2026-12-31 (`v0.3.0`) — Paired Long-Context Quality & `SMQ2-8` Baseline Design
+
+**How `SMQ2-8` preserves Dense-grade accuracy:**
 - Exact Dense FP8 attention below `<= 16,384` tokens (prefill) and `<= 8,192` tokens (decode).
 - Persistent warp-coalesced per-token 2-bit key index (`Q2_g32`, `72 B/tok`, 32-token blocked
   layout `[nkv, n_blk32, 8, 32]`) scored in decode at 1 thread/token via `__dp4a` (`100.0%`
@@ -25,23 +58,6 @@ the default across all 262,144 tokens, alongside fixing 3 shared-memory WAR haza
   stratified MC = `1,024` blocks = `8,192` exact FP8 K+V tokens per head; mean per-layer
   64K attention `RelL2 = 0.0247`, `~0.9997` cosine similarity).
 - Exact Dense FP8 across all 262K tokens remains one env var away (`GLITTER_MINICPMO_FORCE_DENSE=1`).
-
-### Full 1K → 262,144 (`256K`) Context Curve (`chunk=16384`, 32-tok `K=1` Decode)
-
-Command: `./minicpmo_bench --pack ~/models/minicpmo-5.5-nvfp4.sparkle --mode ctx256k --max-ctx 262144 --chunk 16384`
-Startup telemetry: `Loaded in 4779.4 ms (weights 21.47 GiB, KV 16.08 GiB across 8 banks, scratch 2339.1 MiB, Attn=SMQ2-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON)`.
-
-| Context Length | Default `SMQ2-8` Prefill | Default `SMQ2-8` Decode (`K=1`) | Exact Dense FP8 Prefill | Exact Dense FP8 Decode (`K=1`) | BF16 Baseline Decode |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 *(cold)* | 124.8 ms (**8,205 tok/s**) | **121.72 tok/s** *(8.22 ms/tok)* | 131.0 ms (7,814 tok/s) | 123.10 tok/s *(8.12 ms/tok)* | 114.5 tok/s |
-| 4,096 | 331.2 ms (**12,369 tok/s**) | **119.07 tok/s** *(8.40 ms/tok)* | 328.5 ms (12,468 tok/s) | 120.74 tok/s *(8.28 ms/tok)* | 109.2 tok/s |
-| 8,192 | 635.6 ms (**12,888 tok/s**) | **113.65 tok/s** *(8.80 ms/tok)* | 636.0 ms (12,881 tok/s) | 117.76 tok/s *(8.49 ms/tok)* | 103.4 tok/s |
-| 16,384 | 1,342.0 ms (**12,209 tok/s**) | **110.30 tok/s** *(9.07 ms/tok)* | 1,332.3 ms (12,298 tok/s) | 110.75 tok/s *(9.03 ms/tok)* | 95.8 tok/s |
-| 32,768 | 2,812.7 ms (**11,650 tok/s**) | **108.60 tok/s** *(9.21 ms/tok)* | 3,185.9 ms (10,285 tok/s) | 102.98 tok/s *(9.71 ms/tok)* | 84.8 tok/s |
-| 65,536 | 5,913.7 ms (**11,082 tok/s**, **1.48×**) | **105.17 tok/s** *(9.51 ms/tok, **1.18×**)* | 8,747.7 ms (7,492 tok/s) | 89.01 tok/s *(11.24 ms/tok)* | 67.2 tok/s |
-| 131,072 | 13,037.1 ms (**10,054 tok/s**, **2.10×**) | **96.91 tok/s** *(10.32 ms/tok, **1.35×**)* | 27,316.8 ms (4,798 tok/s) | 71.73 tok/s *(13.94 ms/tok)* | 48.0 tok/s |
-| **262,080 (`256K`)** | 30,833.9 ms (**8,500 tok/s**, **3.05×**) | **84.75 tok/s** *(11.80 ms/tok, **1.68×**)* | 94,073.8 ms (2,786 tok/s) | 50.39 tok/s *(19.85 ms/tok)* | 31.5 tok/s |
-| Warm Hit @262K (+16 tok) | 193.2 ms | **87.92 tok/s** (**1.70× Dense · 2.79× BF16**) | 201.4 ms | 51.64 tok/s *(1.64× BF16)* | 31.5 tok/s |
 
 ### Paired Long-Context Accuracy & Determinism Audit (`8K–256K`)
 
@@ -60,40 +76,35 @@ and full default `SMQ2-8` (`SS`) against the retired `v0.2.0` Sparse-4K mode:
 | Top-1 Agreement (`code+prose`, `8K–256K`) | `100.00%` | **`100.00%`** | **`96.93%`** (`97.9%` @ 256K) | `95.01%` | **`94.39%`** (`96.8%` @ 256K) | `78.5%` |
 | Continuation `answer` KL / PPL (`8K–256K`) | `0.0000 / 1.000` | `0.0000 / 1.000` | **`0.00180 / 1.0084`** | — | **`0.02968 / 0.9920`** | — |
 
-### 6 / 6 Single-Needle NIAH Verification (`SMQ2-8` Default, `16K → 245,049` Tokens)
+### 6 / 6 Single-Needle NIAH Verification (`v0.4.0`, `SMQ2-8` Default, `16K → 245,049` Tokens)
 
 | Case | Prompt Tokens | Prefill Speed | Result |
 |---|---:|---:|---:|
-| 16K @ 50% depth | 16,522 | `11,795 tok/s` | **PASS** |
-| 32K @ 50% depth | 32,960 | `11,443 tok/s` | **PASS** |
-| 64K @ 35% depth | 65,674 | `10,810 tok/s` | **PASS** |
-| 131K @ 65% depth | 131,208 | `9,878 tok/s` | **PASS** |
-| 245K @ 10% depth | 245,049 | `8,619 tok/s` | **PASS** |
-| 245K @ 50% depth | 245,049 | `8,644 tok/s` | **PASS** |
+| 16K @ 20% depth | 16,433 | `18,165 tok/s` | **PASS** |
+| 32K @ 50% depth | 32,833 | `18,534 tok/s` | **PASS** |
+| 64K @ 35% depth | 65,593 | `18,629 tok/s` | **PASS** |
+| 131K @ 15% depth | 131,114 | `18,227 tok/s` | **PASS** |
+| 245K @ 10% depth | 245,049 | `17,707 tok/s` | **PASS** |
+| 245K @ 50% depth | 245,049 | `17,650 tok/s` | **PASS** |
 
-### Short-Context Decode & DSpark-15 Speculative Decoding (`gen=128`, CUDA-Graphed)
-
-Optimizations shipped in Wave 5.1–5.2: dedicated `K=1` fused W4A16 MoE GEMV + shared expert
-(direct DSpark tap store, zero intermediate DRAM round-trip), single-launch 128-CTA fused
-router GEMV + softmax + top-8, high-MLP `K=1` coalesced W4A16 `gdn_o/attn_o`, Q2 group-64
-exact-refined LM head (`0.98 ms -> 0.71 ms`, `224 GB/s`), and concave MoE verify-width
-scheduler for DSpark-15 (`Hot-49K` FP8 LM head + L2 FP8 Markov + Dual-SAM Copy Drafter):
+### Short-Context Decode & DSpark-15 Speculative Decoding (`v0.4.0`, CUDA-Graphed)
 
 | Mode / Workload | Throughput | Notes |
 |---|---:|---|
-| Serial `K=1` CUDA-Graphed (`L=35..1024`) | **120.1 – 123.1 tok/s** | ~85% of GB10 238 GB/s sustained memory roofline |
-| DSpark-15 Speculative — Prose | **137.6 – 140.9 tok/s** | `avg_accept=2.02`, `avg_k=3.40` |
-| DSpark-15 Speculative — Fibonacci / Python | **142.0 – 146.6 tok/s** | `avg_accept=2.42–2.51`, `avg_k=4.98–5.06` |
-| DSpark-15 Speculative — C++20 Ring Buffer | **129.8 – 133.5 tok/s** | `avg_accept=1.95–1.97`, `avg_k=3.68–3.89` |
-| DSpark-15 Speculative — Structured JSON | **120.1 – 128.6 tok/s** | `avg_accept=2.17–2.67`, `copy=4–5` |
+| Serial `K=1` CUDA-Graphed (`L=35..1024`) | **123.3 – 125.6 tok/s** | `7.96–8.11 ms/tok` (~88% of GB10 238 GB/s DRAM roofline) |
+| DSpark-15 Speculative — Prose (`gen=64`, FP8 / NVFP4 Hot-49K) | **174.1–178.8 / 194.9–202.4 tok/s** | `avg_accept=2.52–2.74`, `avg_k=4.09–4.20`, 100% lossless greedy verify |
+| DSpark-15 Speculative — Prose (`gen=128`, FP8 Hot-49K default) | **155.6 – 159.0 tok/s** | `avg_accept=2.12`, `avg_k=3.65`, `propose=1.42 ms` |
+| DSpark-15 Speculative — Fibonacci / Python (`gen=128`) | **160.1 – 166.2 tok/s** | `avg_accept=2.54`, `avg_k=5.10` |
+| DSpark-15 Speculative — C++20 Ring Buffer (`gen=128`) | **142.1 – 145.3 tok/s** | `avg_accept=1.97`, `avg_k=3.98`, `copy=3` |
+| DSpark-15 Speculative — Structured JSON (`gen=128`) | **146.1 – 149.4 tok/s** | `avg_accept=2.78`, `copy=4` |
 
 ### Omnimodal & Full-Duplex 1 Hz TDM Latencies (Warm, Single GB10)
 
 | Module | Latency | Output |
 |---|---:|---|
-| Whisper-Medium 24L Audio Encoder (1.0 s 16 kHz PCM) | **6.84 ms** | 10 audio tokens |
-| MiniCPMV4_7 27L Vision + WindowMerger + Resampler (448×448) | **46.04 ms** | 64 visual tokens (8×8, 3D Canvas M-RoPE) |
-| MiniCPMTTS 20L Llama-768 Acoustic LM (CUDA-Graphed) | **47.83 ms** | 25 acoustic codes (1.0 s speech @ 25 Hz) |
+| Whisper-Medium 24L Audio Encoder (1.0 s 16 kHz PCM) | **6.76 ms** | 10 audio tokens |
+| MiniCPMV4_7 27L Vision + WindowMerger + Resampler (448×448) | **43.49 ms** | 64 visual tokens (8×8, 3D Canvas M-RoPE) |
+| MiniCPMTTS 20L Llama-768 Acoustic LM (CUDA-Graphed) | **46.58 ms** | 25 acoustic codes (1.0 s speech @ 25 Hz) |
 | Token2Wav Causal Vocoder (`sparkomni-token2wav`, 24 kHz PCM) | **173.1 ms** / 4.0 s speech | **23.1× real time** (`192,044 B` 24 kHz mono WAV) |
 | End-to-End 1.0 s Full-Duplex TDM Tick (Video + Audio + Speak + TTS) | **~190–265 ms** | < 0.27× real-time budget per 1,000 ms tick |
 | Lock-Free Barge-In (`/v1/duplex/barge_in`) | **< 1 ms** | Atomic interrupt + official `close_broken_unit()` |

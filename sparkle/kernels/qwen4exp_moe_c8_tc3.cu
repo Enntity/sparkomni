@@ -134,11 +134,14 @@ struct Tc3Frag {
     unsigned short e[TC3_SB];
 };
 
-struct Tc3Smem {
-    unsigned unit[TC3_UMAX][3];  // the plan's units: expert, start, n
-    unsigned rows[C8_SLOTS_MAX];  // the plan's rows region
-    float part[4][2][16][8];
-    unsigned short gu[2][16][8];
+template <bool SMALL_M>
+struct Tc3SmemT {
+    static constexpr unsigned kUMax = SMALL_M ? 129u : TC3_UMAX;
+    static constexpr unsigned kSlotsMax = SMALL_M ? 128u : C8_SLOTS_MAX;
+    static constexpr unsigned kPartM = SMALL_M ? 8u : 16u;
+    unsigned unit[kUMax][3];  // the plan's units: expert, start, n
+    unsigned rows[kSlotsMax]; // the plan's rows region
+    float part[4][2][kPartM][8];
     unsigned item[2];
 };
 
@@ -158,18 +161,28 @@ __device__ __forceinline__ void tc3_load(Tc3Frag& f, const unsigned char* b, con
     }
 }
 
-// The item's chain for one m16 tile: super-blocks [0, TC3_SB) of the warp's
-// fragment at real k = k0 + 128 sb + 32 t + 8 j (act gives the A pairs).
-template <typename Act>
+// The item's chain for one m16 (or m8 when SMALL_M) tile: super-blocks [0, TC3_SB) of the warp's
+// fragment at real k = k0 + 128 sb + 32 t + 8 j. Uses 1x hardware FP8x2 scale decode per SB!
+template <bool SMALL_M, typename Act>
 __device__ __forceinline__ void tc3_chain(const Tc3Frag& f, unsigned k0, unsigned t, float (&acc)[4], Act&& act) {
 #pragma unroll
     for (unsigned sb = 0; sb < TC3_SB; sb++) {
+        const __half2_raw sh =
+            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(f.e[sb]), __NV_E4M3);
+        const float2 sc = __half22float2(__half2(sh));
+        const float d0 = sc.x * 16384.0f;
+        const float d1 = sc.y * 16384.0f;
         const unsigned q[4] = {f.w[sb].x, f.w[sb].y, f.w[sb].z, f.w[sb].w};
 #pragma unroll
         for (unsigned j = 0; j < 4; j++) {
+            const float d = (j < 2) ? d0 : d1;
             unsigned a[4], a8[4];
             act(k0 + 128 * sb + 32 * t + 8 * j, a, a8);
-            tc_block(acc, q[j], (unsigned char)(f.e[sb] >> (8 * (j >> 1))), a, a8);
+            if constexpr (SMALL_M) {
+                tc_block_scaled_m8(acc, q[j], d, a);
+            } else {
+                tc_block_scaled(acc, q[j], d, a, a8);
+            }
         }
     }
 }
@@ -214,11 +227,11 @@ __device__ __forceinline__ Tc3Item tc3_item(unsigned i, unsigned L, unsigned R) 
     return {3u, 0u, 0u};
 }
 
-template <bool CLAMP>
+template <bool CLAMP, bool SMALL_M = false>
 __device__ __forceinline__ void tc3_body(TC3_ARGS) {
     // 8 warps: 4 K quarters x {gate, up}; D's 64 columns as 8 n8 tiles.
     if (blockDim.x != 256) __trap();
-    __shared__ Tc3Smem sm;
+    __shared__ Tc3SmemT<SMALL_M> sm;
     const unsigned slots = rows * top_k;
     const unsigned U = ws[0], L = ws[2], R = U - L;
     // The unit's weight `which` (0/1 gate packed/scale, 2/3 up, 4/5 down)
@@ -268,73 +281,113 @@ __device__ __forceinline__ void tc3_body(TC3_ARGS) {
             for (unsigned i = threadIdx.x; i < n * (C8_H / 8); i += blockDim.x)
                 *(uint4*)(C + (size_t)slot(it.u, i / (C8_H / 8)) * C8_H + 8 * (i % (C8_H / 8))) = make_uint4(0, 0, 0, 0);
     };
-    // gate/up + SiLU of the unit's columns [8x, 8x + 8), m16 tile by tile;
-    // then the unit's G count, released after every thread's act stores.
+    // gate/up + SiLU of the unit's columns [8x, 8x + 8): fused 1-barrier epilogue + hardware
+    // PTX 7.0+ `red.release.gpu` (eliminates `sm.gu`, 1 CTA barrier/item, and 256-thr __threadfence!).
     const auto run_g = [&](const Tc3Item& it, const Tc3Frag& f) {
         const unsigned n = sm.unit[it.u][2], n0 = 8 * it.x;
         const bool sh = sm.unit[it.u][0] == C8_SHARED;
-        for (unsigned m0 = 0; m0 < n; m0 += 16) {
-            const unsigned mt = min(16u, n - m0);
-            const bool r0 = g < mt, r1 = g + 8 < mt;
-            const unsigned q0 = slot(it.u, m0 + (r0 ? g : 0)), q1 = slot(it.u, m0 + (r1 ? g + 8 : 0));
+        if constexpr (SMALL_M) {
+            const unsigned mt = n;
+            const bool r0 = g < mt;
+            const unsigned q0 = slot(it.u, r0 ? g : 0u);
             const __nv_bfloat16* A0 = A + (size_t)(sh ? q0 : q0 / top_k) * C8_H;
-            const __nv_bfloat16* A1 = A + (size_t)(sh ? q1 : q1 / top_k) * C8_H;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            tc3_chain(f, kq * (C8_H / 4), t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&a8)[4]) {
+            tc3_chain<true>(f, kq * (C8_H / 4), t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&)[4]) {
                 const uint4 z = make_uint4(0, 0, 0, 0);
-                tc_a8(r0 ? *(const uint4*)(A0 + k) : z, a);
-                tc_a8(r1 ? *(const uint4*)(A1 + k) : z, a8);
+                tc_a8(r0 ? __ldg(reinterpret_cast<const uint4*>(A0 + k)) : z, a);
             });
-            sm.part[kq][proj][g][2 * t] = acc[0]; sm.part[kq][proj][g][2 * t + 1] = acc[1];
-            sm.part[kq][proj][g + 8][2 * t] = acc[2]; sm.part[kq][proj][g + 8][2 * t + 1] = acc[3];
+            sm.part[kq][proj][g][2 * t] = acc[0];
+            sm.part[kq][proj][g][2 * t + 1] = acc[1];
             __syncthreads();
-            {
-                const unsigned p = threadIdx.x >> 7, m = (threadIdx.x >> 3) & 15u, j = threadIdx.x & 7u;
-                const float v = ((sm.part[0][p][m][j] + sm.part[1][p][m][j]) + sm.part[2][p][m][j]) + sm.part[3][p][m][j];
-                sm.gu[p][m][j] = __bfloat16_as_ushort(__float2bfloat16(v * s2(it.u, p)));
-            }
-            __syncthreads();
-            if (threadIdx.x < mt * 8) {
-                const unsigned m = threadIdx.x >> 3, j = threadIdx.x & 7u, q = slot(it.u, m0 + m);
+            if (threadIdx.x < mt * 8u) {
+                const unsigned m = threadIdx.x >> 3, j = threadIdx.x & 7u, q = slot(it.u, m);
+                const float vg = ((sm.part[0][0][m][j] + sm.part[1][0][m][j]) + sm.part[2][0][m][j]) + sm.part[3][0][m][j];
+                const float vu = ((sm.part[0][1][m][j] + sm.part[1][1][m][j]) + sm.part[2][1][m][j]) + sm.part[3][1][m][j];
+                const unsigned short bg = __bfloat16_as_ushort(__float2bfloat16(vg * s2(it.u, 0)));
+                const unsigned short bu = __bfloat16_as_ushort(__float2bfloat16(vu * s2(it.u, 1)));
                 act[(size_t)(sh ? slots + q : q) * C8_I + n0 + j] =
-                    __float2bfloat16(tc_silu_up<CLAMP>(sm.gu[0][m][j], sm.gu[1][m][j], !sh));
+                    __float2bfloat16(tc_silu_up<CLAMP>(bg, bu, !sh));
+            }
+        } else {
+            for (unsigned m0 = 0; m0 < n; m0 += 16) {
+                const unsigned mt = min(16u, n - m0);
+                const bool r0 = g < mt, r1 = g + 8 < mt;
+                const unsigned q0 = slot(it.u, m0 + (r0 ? g : 0)), q1 = slot(it.u, m0 + (r1 ? g + 8 : 0));
+                const __nv_bfloat16* A0 = A + (size_t)(sh ? q0 : q0 / top_k) * C8_H;
+                const __nv_bfloat16* A1 = A + (size_t)(sh ? q1 : q1 / top_k) * C8_H;
+                float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                tc3_chain<false>(f, kq * (C8_H / 4), t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&a8)[4]) {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    tc_a8(r0 ? __ldg(reinterpret_cast<const uint4*>(A0 + k)) : z, a);
+                    tc_a8(r1 ? __ldg(reinterpret_cast<const uint4*>(A1 + k)) : z, a8);
+                });
+                sm.part[kq][proj][g][2 * t] = acc[0]; sm.part[kq][proj][g][2 * t + 1] = acc[1];
+                sm.part[kq][proj][g + 8][2 * t] = acc[2]; sm.part[kq][proj][g + 8][2 * t + 1] = acc[3];
+                __syncthreads();
+                if (threadIdx.x < mt * 8u) {
+                    const unsigned m = threadIdx.x >> 3, j = threadIdx.x & 7u, q = slot(it.u, m0 + m);
+                    const float vg = ((sm.part[0][0][m][j] + sm.part[1][0][m][j]) + sm.part[2][0][m][j]) + sm.part[3][0][m][j];
+                    const float vu = ((sm.part[0][1][m][j] + sm.part[1][1][m][j]) + sm.part[2][1][m][j]) + sm.part[3][1][m][j];
+                    const unsigned short bg = __bfloat16_as_ushort(__float2bfloat16(vg * s2(it.u, 0)));
+                    const unsigned short bu = __bfloat16_as_ushort(__float2bfloat16(vu * s2(it.u, 1)));
+                    act[(size_t)(sh ? slots + q : q) * C8_I + n0 + j] =
+                        __float2bfloat16(tc_silu_up<CLAMP>(bg, bu, !sh));
+                }
+                if (m0 + 16u < n) __syncthreads();
             }
         }
-        __threadfence();
         __syncthreads();
-        if (threadIdx.x == 0) atomicAdd(done + it.u, 1u);
-    };
-    // down of the unit's columns [64x, 64x + 64): warp w the n8 tile 8w,
-    // once the unit's 80 G items are done (acquire).
-    const auto run_d = [&](const Tc3Item& it, const Tc3Frag& f) {
         if (threadIdx.x == 0) {
-            unsigned c;
-            while (true) {
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(c) : "l"(done + it.u) : "memory");
-                if (c >= TC3_G) break;
-                __nanosleep(100);
-            }
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(done + it.u) : "memory");
         }
-        __syncthreads();
+    };
+    unsigned last_ready_u = 0xFFFFFFFFu;
+    // down of the unit's columns [64x, 64x + 64): warp w the n8 tile 8w,
+    // once the unit's G items are done (acquire).
+    const auto run_d = [&](const Tc3Item& it, const Tc3Frag& f) {
+        if (it.u != last_ready_u) {
+            if (threadIdx.x == 0) {
+                unsigned c;
+                while (true) {
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(c) : "l"(done + it.u) : "memory");
+                    if (c >= TC3_G) break;
+                    __nanosleep(100);
+                }
+            }
+            __syncthreads();
+            last_ready_u = it.u;
+        }
         const unsigned n = sm.unit[it.u][2];
         const bool sh = sm.unit[it.u][0] == C8_SHARED;
         const float sc = s2(it.u, 2);
         __nv_bfloat16* out = sh ? sh_down_out : C;
         const unsigned col = 64 * it.x + 8 * warp + 2 * t;
-        for (unsigned m0 = 0; m0 < n; m0 += 16) {
-            const unsigned mt = min(16u, n - m0);
-            const bool r0 = g < mt, r1 = g + 8 < mt;
-            const unsigned q0 = slot(it.u, m0 + (r0 ? g : 0)), q1 = slot(it.u, m0 + (r1 ? g + 8 : 0));
+        if constexpr (SMALL_M) {
+            const bool r0 = g < n;
+            const unsigned q0 = slot(it.u, r0 ? g : 0u);
             const __nv_bfloat16* X0 = act + (size_t)(sh ? slots + q0 : q0) * C8_I;
-            const __nv_bfloat16* X1 = act + (size_t)(sh ? slots + q1 : q1) * C8_I;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            tc3_chain(f, 0, t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&a8)[4]) {
+            tc3_chain<true>(f, 0, t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&)[4]) {
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 tc_a8(r0 ? *(const uint4*)(X0 + k) : z, a);
-                tc_a8(r1 ? *(const uint4*)(X1 + k) : z, a8);
             });
             if (r0) *(unsigned*)(out + (size_t)q0 * C8_H + col) = tc_bf16x2(acc[0] * sc, acc[1] * sc);
-            if (r1) *(unsigned*)(out + (size_t)q1 * C8_H + col) = tc_bf16x2(acc[2] * sc, acc[3] * sc);
+        } else {
+            for (unsigned m0 = 0; m0 < n; m0 += 16) {
+                const unsigned mt = min(16u, n - m0);
+                const bool r0 = g < mt, r1 = g + 8 < mt;
+                const unsigned q0 = slot(it.u, m0 + (r0 ? g : 0)), q1 = slot(it.u, m0 + (r1 ? g + 8 : 0));
+                const __nv_bfloat16* X0 = act + (size_t)(sh ? slots + q0 : q0) * C8_I;
+                const __nv_bfloat16* X1 = act + (size_t)(sh ? slots + q1 : q1) * C8_I;
+                float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                tc3_chain<false>(f, 0, t, acc, [&](unsigned k, unsigned (&a)[4], unsigned (&a8)[4]) {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    tc_a8(r0 ? *(const uint4*)(X0 + k) : z, a);
+                    tc_a8(r1 ? *(const uint4*)(X1 + k) : z, a8);
+                });
+                if (r0) *(unsigned*)(out + (size_t)q0 * C8_H + col) = tc_bf16x2(acc[0] * sc, acc[1] * sc);
+                if (r1) *(unsigned*)(out + (size_t)q1 * C8_H + col) = tc_bf16x2(acc[2] * sc, acc[3] * sc);
+            }
         }
     };
     const auto run = [&](const Tc3Item& it, const Tc3Frag& f) {
@@ -343,10 +396,24 @@ __device__ __forceinline__ void tc3_body(TC3_ARGS) {
         else run_d(it, f);
     };
     // Claims in order; weights one item ahead (registers f0 / f1).
+    // Wave D11-1: For SMALL_M, claim 2 consecutive items per atomic (2x less global atomic
+    // contention, 2x fewer CTA barriers, 2x same-expert L1 reuse on A0/act and done[u] check!).
+    unsigned batch_cur = 0u, batch_rem = 0u;
     const auto next = [&](unsigned b) {
-        if (threadIdx.x == 0) sm.item[b] = atomicAdd(claim, 1u);
-        __syncthreads();
-        return tc3_item(sm.item[b], L, R);
+        if constexpr (SMALL_M) {
+            if (batch_rem == 0u) {
+                if (threadIdx.x == 0) sm.item[b] = atomicAdd(claim, 2u);
+                __syncthreads();
+                batch_cur = sm.item[b];
+                batch_rem = 2u;
+            }
+            --batch_rem;
+            return tc3_item(batch_cur++, L, R);
+        } else {
+            if (threadIdx.x == 0) sm.item[b] = atomicAdd(claim, 1u);
+            __syncthreads();
+            return tc3_item(sm.item[b], L, R);
+        }
     };
     Tc3Frag f0, f1;
     Tc3Item cur = next(0);
@@ -355,19 +422,21 @@ __device__ __forceinline__ void tc3_body(TC3_ARGS) {
         Tc3Item nx = next(1);
         fetch(nx, f1);
         run(cur, f0);
-        __syncthreads();
         if (nx.kind == 3) break;
         cur = next(0);
         fetch(cur, f0);
         run(nx, f1);
-        __syncthreads();
     }
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3(TC3_ARGS) {
-    tc3_body<true>(TC3_PASS);
+    tc3_body<true, false>(TC3_PASS);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) qwen4exp_moe_c8_tc3_nc(TC3_ARGS) {
     atlas_pdl_enter();
-    tc3_body<false>(TC3_PASS);
+    tc3_body<false, false>(TC3_PASS);
+}
+extern "C" __global__ void __launch_bounds__(256, 3) qwen4exp_moe_c8_tc3_nc_m8(TC3_ARGS) {
+    atlas_pdl_enter();
+    tc3_body<false, true>(TC3_PASS);
 }

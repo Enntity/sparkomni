@@ -367,6 +367,11 @@ class MiniCpmoEngine {
 
     // MoE
     const void* moe_router{nullptr};
+    const std::uint8_t* moe_router_fp8{nullptr};    // [E, H] row-wise FP8 E4M3 (load-time quant)
+    const float* moe_router_sc{nullptr};            // [E] FP32 row scales
+    const std::uint8_t* moe_router_fp4_q{nullptr};  // [E, H/2] per-row-s2 NVFP4 (load-time quant)
+    const std::uint8_t* moe_router_fp4_s{nullptr};  // [E, H/16] linear UE4M3 scales
+    const float* moe_router_fp4_s2{nullptr};        // [E] FP32 per-row s2
     const void* moe_sh_gate_w{nullptr};
     Nvfp4LinearView moe_sh_gate{};
     Nvfp4LinearView moe_sh_up{};

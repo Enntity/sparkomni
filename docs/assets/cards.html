@@ -60,13 +60,13 @@
 <div class="title" id="title"><span class="a">Spark</span><span class="b">Omni</span></div>
 <div class="sub" id="sub">MiniCPM-o 5.5 35B<i>·</i>Full-Duplex<i>·</i>256K<i>·</i>DGX Spark</div>
 <div class="stats" id="stats">
-  <div class="stat"><div class="k">SMQ2 Prefill</div><div class="v">12.9<small>K/s</small></div><div class="n">8.5K@262K · 6/6 NIAH</div></div>
-  <div class="stat"><div class="k">Decode K=1</div><div class="v">122<small>/s</small></div><div class="n">88@262K · 159 DSp</div></div>
-  <div class="stat"><div class="k">24 kHz Voice</div><div class="v">23<small>×RT</small></div><div class="n">6.8ms aud · 46ms vis</div></div>
+  <div class="stat"><div class="k">SMQ2 Prefill</div><div class="v">20.3<small>K/s</small></div><div class="n">17.5K@262K · 6/6 NIAH</div></div>
+  <div class="stat"><div class="k">Decode K=1</div><div class="v">126<small>/s</small></div><div class="n">100@262K · 202 DSp</div></div>
+  <div class="stat"><div class="k">24 kHz Voice</div><div class="v">23<small>×RT</small></div><div class="n">6.8ms aud · 43ms vis</div></div>
 </div>
 <div class="feats" id="feats">
   <div class="feat"><div class="ico">O</div><span>Live <b>vision, speech &amp; 24 kHz voice</b> + barge-in</span></div>
-  <div class="feat"><div class="ico">K</div><span><b>SMQ2-8 262K</b>: 3.1× Dense · lossless recall</span></div>
+  <div class="feat"><div class="ico">K</div><span><b>SMQ2-8 262K</b>: 3.4× Dense · lossless recall</span></div>
   <div class="feat"><div class="ico">⌂</div><span>Native C++20/CUDA <b>Glitter + Live Studio</b></span></div>
 </div>
 <svg id="viz"></svg>
@@ -171,7 +171,7 @@ for (let i = 0; i <= 4; i++) {
 // Orbiting modality nodes + central full-duplex acoustic orb
 const nodes = [
   { k: 0.85, c: "#45f59a", top: "LIVE", bot: "24kHz", dx: 0.0, dy: 0.04, rMul: 0.25 },
-  { k: 1.75, c: "#ff4fd8", top: "EYE", bot: "46ms", dx: -0.38, dy: 0.38, rMul: 0.22 },
+  { k: 1.75, c: "#ff4fd8", top: "EYE", bot: "43ms", dx: -0.38, dy: 0.38, rMul: 0.22 },
   { k: 1.95, c: "#ffe23d", top: "256K", bot: "6/6", dx: 0.42, dy: -0.38, rMul: 0.23 },
   { k: 2.35, c: "#3ee8ff", top: "EAR", bot: "6.8ms", dx: -0.44, dy: -0.40, rMul: 0.21 },
 ];
