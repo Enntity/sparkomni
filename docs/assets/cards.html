@@ -60,18 +60,18 @@
 <div class="title" id="title"><span class="a">Spark</span><span class="b">Omni</span></div>
 <div class="sub" id="sub">MiniCPM-o 5.5 35B<i>·</i>Full-Duplex<i>·</i>256K<i>·</i>DGX Spark</div>
 <div class="stats" id="stats">
-  <div class="stat"><div class="k">Prefill 262K</div><div class="v">13.5<small>K/s</small></div><div class="n">Flat · 6/6 NIAH</div></div>
-  <div class="stat"><div class="k">Decode 262K</div><div class="v">110<small>/s</small></div><div class="n">3.5× BF16 · 159 DSp</div></div>
+  <div class="stat"><div class="k">SMQ2 Prefill</div><div class="v">12.9<small>K/s</small></div><div class="n">8.5K@262K · 6/6 NIAH</div></div>
+  <div class="stat"><div class="k">Decode K=1</div><div class="v">122<small>/s</small></div><div class="n">88@262K · 159 DSp</div></div>
   <div class="stat"><div class="k">24 kHz Voice</div><div class="v">23<small>×RT</small></div><div class="n">6.8ms aud · 46ms vis</div></div>
 </div>
 <div class="feats" id="feats">
   <div class="feat"><div class="ico">O</div><span>Live <b>vision, speech &amp; 24 kHz voice</b> + barge-in</span></div>
-  <div class="feat"><div class="ico">K</div><span>Zero context cliff through <b>262,144 tokens</b></span></div>
+  <div class="feat"><div class="ico">K</div><span><b>SMQ2-8 262K</b>: 3.1× Dense · lossless recall</span></div>
   <div class="feat"><div class="ico">⌂</div><span>Native C++20/CUDA <b>Glitter + Live Studio</b></span></div>
 </div>
 <svg id="viz"></svg>
 <div class="gh" id="gh"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>github.com/Enntity/sparkomni</span></div>
-<div class="foot" id="foot">MiniCPM-o 5.5 (35B-A3B MoE NVFP4) · Glitter SM121 · Apache-2.0</div>
+<div class="foot" id="foot">MiniCPM-o 5.5 (35B-A3B NVFP4) · SMQ2-8 · 388/s B=16 · Apache-2.0</div>
 <script>
 const P = new URLSearchParams(location.search);
 const CARD = P.get("card") || "social";

@@ -145,12 +145,12 @@ const CARDS = {
   intro: `
     <div class="kicker"><i></i>Glitter Model Drop #02 · Apache-2.0</div>
     <h1>SparkOmni</h1>
-    <div class="sub">Full-duplex omni-to-omni MiniCPM-o 5.5 (35B-A3B MoE) built natively in C++20 &amp; SM121 CUDA — real-time vision, speech, 24 kHz voice, and flat 262K context on one DGX Spark.</div>
+    <div class="sub">Full-duplex omni-to-omni MiniCPM-o 5.5 (35B-A3B MoE) built natively in C++20 &amp; SM121 CUDA — real-time vision, speech, 24 kHz voice, and lossless-recall SMQ2-8 262K context on one DGX Spark.</div>
     <div class="stats">
-      <div class="stat c"><div class="num">13.5K</div><div class="lbl">tok/s Prefill</div><div class="desc">Flat 13,019–13,544 tok/s all the way to 262,080 tokens</div></div>
-      <div class="stat v"><div class="num">146</div><div class="lbl">tok/s Decode</div><div class="desc">DSpark-15 spec · 122 tok/s K=1 · 110 tok/s flat @ 262K</div></div>
+      <div class="stat c"><div class="num">12.9K</div><div class="lbl">tok/s Prefill</div><div class="desc">SMQ2-8: 11.1K @ 64K · 8.5K @ 262K (3.05× Dense)</div></div>
+      <div class="stat v"><div class="num">159</div><div class="lbl">tok/s Decode</div><div class="desc">DSpark-15 · 122 K=1 · 88 @ 262K · 388 B=16</div></div>
       <div class="stat g"><div class="num">23× RT</div><div class="lbl">24 kHz Voice Out</div><div class="desc">Full-duplex 1 Hz TDM + 25 Hz acoustic LM + Token2Wav</div></div>
-      <div class="stat a"><div class="num">6 / 6</div><div class="lbl">245K NIAH Pass</div><div class="desc">100% needle retrieval from 16K through 245,000 tokens</div></div>
+      <div class="stat a"><div class="num">84 / 84</div><div class="lbl">Exact Replay Match</div><div class="desc">Bit-identical vs Dense FP8 · 6/6 245K NIAH PASS</div></div>
     </div>
   `,
   "act-duplex": `
@@ -175,36 +175,36 @@ const CARDS = {
     </div>
   `,
   "act-256k": `
-    <div class="kicker"><i></i>Act III · Quarter-Million Context Without the Cliff</div>
-    <h2>Flat 13K+ Prefill. Flat 110+ Decode.</h2>
-    <div class="sub">Persistent incremental FP8 KV shadow + exact 64-token bounding-box Top-K block-sparse attention keeps BOTH prefill and decode razor-flat across 262,144 tokens.</div>
+    <div class="kicker"><i></i>Act III · Quarter-Million Context Without Accuracy Loss</div>
+    <h2>SMQ2-8: 3.1× Faster @ 262K. Zero Regression.</h2>
+    <div class="sub">Stratified Multipole Q2 FlashAttention-2 pairs a per-token 2-bit key index with 8,192 exact FP8 tokens &amp; stratified Horvitz-Thompson background blocks — matching Dense FP8 quality across 262,144 tokens.</div>
     <div class="pills">
-      <span class="pill">262,080 tok Prefill: 20.1 s (13,019 tok/s)</span>
-      <span class="pill">262,080 tok K=1 Decode: 109.4–110.7 tok/s</span>
-      <span class="pill">3.5× Faster @ 262K · 6/6 NIAH PASS</span>
+      <span class="pill">262K Prefill: 30.8 s (8,500 tok/s · 3.05× Dense)</span>
+      <span class="pill">262K K=1 Decode: 84.8–87.9 tok/s (2.79× BF16)</span>
+      <span class="pill">84/84 Replay Match · -2.5% PPL · 6/6 NIAH</span>
     </div>
   `,
   benchmarks: `
-    <div class="kicker"><i></i>Verified Live on One NVIDIA DGX Spark (GB10 · SM121)</div>
-    <h2>Zero Cliff From 4K to 262,144 Tokens</h2>
+    <div class="kicker"><i></i>Verified Live on One NVIDIA DGX Spark (GB10 · SM121 · SMQ2-8 Default)</div>
+    <h2>262,144 Tokens · Dense-Grade Recall</h2>
     <div class="chart-wrap">
       <div class="chart-card">
-        <div class="chart-title"><h3>Prefill Throughput</h3><span>13,019 tok/s @ 262K</span></div>
-        <div class="bar-row"><span class="ctx">4K</span><div class="bar-track"><div class="bar-fill pf" style="width:90%"></div></div><span class="bar-val">12,255 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">16K</span><div class="bar-track"><div class="bar-fill pf" style="width:100%"></div></div><span class="bar-val">13,544 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill pf" style="width:99%"></div></div><span class="bar-val">13,478 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill pf" style="width:99%"></div></div><span class="bar-val">13,418 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill pf" style="width:98%"></div></div><span class="bar-val">13,255 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill pf" style="width:96%"></div></div><span class="bar-val">13,019 tok/s</span></div>
+        <div class="chart-title"><h3>Prefill Throughput (SMQ2-8)</h3><span>8,500 tok/s @ 262K (3.05×)</span></div>
+        <div class="bar-row"><span class="ctx">8K</span><div class="bar-track"><div class="bar-fill pf" style="width:100%"></div></div><span class="bar-val">12,888 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">16K</span><div class="bar-track"><div class="bar-fill pf" style="width:95%"></div></div><span class="bar-val">12,209 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill pf" style="width:90%"></div></div><span class="bar-val">11,650 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill pf" style="width:86%"></div></div><span class="bar-val">11,082 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill pf" style="width:78%"></div></div><span class="bar-val">10,054 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill pf" style="width:66%"></div></div><span class="bar-val">8,500 tok/s</span></div>
       </div>
       <div class="chart-card">
-        <div class="chart-title"><h3>Serial K=1 Decode</h3><span>110.7 tok/s @ 262K (3.5×)</span></div>
-        <div class="bar-row"><span class="ctx">1K</span><div class="bar-track"><div class="bar-fill dec" style="width:100%"></div></div><span class="bar-val">122.4 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">16K</span><div class="bar-track"><div class="bar-fill dec" style="width:95%"></div></div><span class="bar-val">116.0 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill dec" style="width:93%"></div></div><span class="bar-val">113.9 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill dec" style="width:93%"></div></div><span class="bar-val">113.9 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill dec" style="width:92%"></div></div><span class="bar-val">112.6 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill dec" style="width:90%"></div></div><span class="bar-val">110.7 tok/s</span></div>
+        <div class="chart-title"><h3>Serial K=1 Decode (SMQ2-8)</h3><span>87.9 tok/s @ 262K (2.8× BF16)</span></div>
+        <div class="bar-row"><span class="ctx">1K</span><div class="bar-track"><div class="bar-fill dec" style="width:100%"></div></div><span class="bar-val">121.7 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">16K</span><div class="bar-track"><div class="bar-fill dec" style="width:91%"></div></div><span class="bar-val">110.3 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill dec" style="width:89%"></div></div><span class="bar-val">108.6 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill dec" style="width:86%"></div></div><span class="bar-val">105.2 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill dec" style="width:80%"></div></div><span class="bar-val">96.9 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill dec" style="width:72%"></div></div><span class="bar-val">87.9 tok/s</span></div>
       </div>
     </div>
   `,

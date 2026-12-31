@@ -3,7 +3,7 @@
 # (MiniCPM-o 5.5 35B-A3B NVFP4 + DSpark-15 + Whisper-24L + MiniCPMV4_7 + MiniCPMTTS).
 # Builds against an installed public Apache-2.0 Glitter SDK (`find_package(Glitter REQUIRED)`).
 cmake_minimum_required(VERSION 3.22)
-project(sparkomni_sparkle VERSION 0.2.0 LANGUAGES CXX)
+project(sparkomni_sparkle VERSION 0.3.0 LANGUAGES CXX)
 
 find_package(Glitter REQUIRED)
 if(GLITTER_HAS_CUDA)

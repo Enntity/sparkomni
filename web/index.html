@@ -749,12 +749,12 @@ body.drawer #drawer { transform: none; }
           <dt>MiniCPMV4_7</dt><dd>${eng.vision_loaded ? "ACTIVE" : "OFF"}</dd>
           <dt>MiniCPMTTS</dt><dd>${eng.tts_loaded ? "ACTIVE (25 Hz)" : "OFF"}</dd>
           <dt>Token2Wav</dt><dd>${t2w.enabled ? "24 kHz LIVE" : "Codes + WebSpeech"}</dd>
-          <dt>Attention</dt><dd>${eng.attention_mode || "dense_fp8"}</dd>
+          <dt>Attention</dt><dd>${eng.attention_mode || "smq2_fp8"}</dd>
           <dt>CUDA Graphs</dt><dd>${eng.cuda_graphs ? "CAPTURED" : "Eager"}</dd>
           <dt>Cold Load</dt><dd>${h.load_secs ? h.load_secs.toFixed(2) + " s" : "—"}</dd>
         </dl>
         <div class="field"><span style="color:var(--mute);font-size:12.5px">
-          Native C++20/CUDA SM121 Glitter engine. Exact Dense FP8 full-context attention across 262K by default (opt-in experimental sparse acceleration available via GLITTER_MINICPMO_EXPERIMENTAL_SPARSE=1).
+          Native C++20/CUDA SM121 Glitter engine. Stratified Multipole Q2 FlashAttention-2 (SMQ2-8) across 262K by default (exact Dense FP8 available via GLITTER_MINICPMO_FORCE_DENSE=1).
         </span></div>
       `;
     } else if (state.drawerTab === "duplex") {

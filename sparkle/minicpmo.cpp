@@ -239,18 +239,15 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
     const char* e = std::getenv(name);
     return (e && std::strcmp(e, val) == 0);
   };
-  // Default: exact Dense FP8 full-context attention across both prefill and decode.
-  // Sparse-4K bounding-box acceleration is strictly opt-in experimental mode.
-  const bool exp_sparse_all = env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE", "1");
-  force_dense_prefill_ =
-      !(exp_sparse_all || env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_PREFILL", "1") ||
-        env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0"));
-  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1")) force_dense_prefill_ = true;
+  // Default: Stratified Multipole Q2 FlashAttention-2 (SMQ2-8: exact Dense FP8 <= 16K prefill
+  // and <= 8K decode; Q2_g32 / K_mean4 + 8K exact/stratified-MC blocks across 256K).
+  // Set GLITTER_MINICPMO_FORCE_DENSE=1 (or _DENSE_PREFILL=1 / _DENSE_DECODE=1) for 100% Dense FP8.
+  const bool force_dense_all = env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1");
+  force_dense_prefill_ = force_dense_all || env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1");
+  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0")) force_dense_prefill_ = false;
 
-  force_dense_decode_ =
-      !(exp_sparse_all || env_eq("GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_DECODE", "1") ||
-        env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0"));
-  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1")) force_dense_decode_ = true;
+  force_dense_decode_ = force_dense_all || env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1");
+  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0")) force_dense_decode_ = false;
 
   // Stream the ENTIRE 256B-aligned `.glit` payload slab into ONE contiguous WeightArena region!
   const std::size_t payload_sz = gf.payload_bytes();
@@ -584,7 +581,7 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
                               ? "BF16"
                               : ((force_dense_prefill_ && force_dense_decode_)
                                      ? "Dense-FP8"
-                                     : "Experimental-Sparse-FP8");
+                                     : "SMQ2-FP8");
   std::fprintf(stderr,
                "[glitter-minicpmo] Loaded in %.1f ms (weights %.2f GiB, KV %.2f GiB across %d "
                "banks, scratch %.1f MiB, Attn=%s, DSpark=%s, Audio=%s, Vision=%s, TTS=%s)\n",
@@ -643,18 +640,20 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
         align256(static_cast<std::size_t>(bk.max_ctx) * cfg_.attn_kv_dim() * 2u);
     const std::size_t kv_slab_sz = kNumFullLayers * 2u * one_kv;
 
-    // Persistent per-bank FP8 KV shadow + 64-token K_mid/K_rad bounding-box summaries
+    // Persistent per-bank FP8 KV shadow + Stratified Multipole Q2 (`SMQ2-8`: Q2_g32 + K_mean4)
     const std::uint32_t max_ctx_pad64 = (bk.max_ctx + 63u) & ~63u;
     const std::uint32_t fp8_stride_blks = max_ctx_pad64 >> 2;
-    const std::uint32_t blk64_stride = max_ctx_pad64 >> 6;
+    const std::uint32_t blk4_stride = fp8_stride_blks;
     const std::size_t nkv_sz = cfg_.num_key_value_heads;
     const std::size_t one_k_fp8 = align256(nkv_sz * max_ctx_pad64 * 256u);
     const std::size_t one_v_fp8 = align256(nkv_sz * fp8_stride_blks * 256u * 4u);
     const std::size_t one_sc = align256(nkv_sz * max_ctx_pad64 * 4u);
-    const std::size_t one_blk_fp8 = align256(nkv_sz * blk64_stride * 256u);
-    const std::size_t one_blk_sc = align256(nkv_sz * blk64_stride * 4u);
+    const std::size_t one_k_q2 = align256(nkv_sz * max_ctx_pad64 * 16u * 4u);
+    const std::size_t one_k_q2_sc = align256(nkv_sz * max_ctx_pad64 * 8u);
+    const std::size_t one_k_m4 = align256(nkv_sz * blk4_stride * 256u);
+    const std::size_t one_k_m4_sc = align256(nkv_sz * blk4_stride * 4u);
     const std::size_t one_fp8_layer =
-        one_k_fp8 + one_v_fp8 + 2u * one_sc + 2u * one_blk_fp8 + 2u * one_blk_sc;
+        one_k_fp8 + one_v_fp8 + 2u * one_sc + one_k_q2 + one_k_q2_sc + one_k_m4 + one_k_m4_sc;
     const std::size_t fp8_slab_sz = kNumFullLayers * one_fp8_layer;
 
     if (cudaMalloc(&bk.d_kv_slab, kv_slab_sz) != cudaSuccess ||
@@ -680,12 +679,12 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
       fv.v_fp8 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_v_fp8;
       fv.k_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
       fv.v_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
-      fv.k_mid_fp8 = lp + lo; lo += one_blk_fp8;
-      fv.k_rad_fp8 = lp + lo; lo += one_blk_fp8;
-      fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_blk_sc;
-      fv.k_rad_scale = reinterpret_cast<float*>(lp + lo); lo += one_blk_sc;
+      fv.k_q2 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_k_q2;
+      fv.k_q2_sc = lp + lo; lo += one_k_q2_sc;
+      fv.k_mid_fp8 = lp + lo; lo += one_k_m4;
+      fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_k_m4_sc;
       fv.fp8_stride_blks = fp8_stride_blks;
-      fv.blk64_stride = blk64_stride;
+      fv.blk64_stride = blk4_stride;
     }
     auto* gp = static_cast<std::uint8_t*>(bk.d_gdn_slab);
     auto* sp = static_cast<std::uint8_t*>(bk.d_stage_slab);
@@ -722,7 +721,7 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   const std::size_t H = cfg_.hidden_size;
   const std::size_t I = cfg_.moe_intermediate_size;
   const std::size_t K_top = cfg_.num_experts_per_tok;
-  const std::size_t max_q_groups = (C + 31u) >> 5;
+  const std::size_t max_q_groups = (C + 15u) >> 4;  // 16-tok query tiles (1024 for C=16384)
 
   std::size_t sb = 0;
   sb += align256(C * 4u) * 5u;                              // tok_ids, pos_t/h/w, mm_map
@@ -751,7 +750,9 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
   sb += align256((1024u + 64u) * I * 2u);                   // tc3_act
   sb += align256(max_q_groups * cfg_.num_key_value_heads * kMaxSparseSelBlks * 2u);  // blk_lists
   sb += align256(max_q_groups * cfg_.num_key_value_heads * 2u);                       // blk_counts
-  sb += align256(cfg_.num_key_value_heads * 4096u * 4u);                              // decode_blk_scores
+  sb += align256(max_q_groups * cfg_.num_key_value_heads * 4u);                        // blk_mc_weight
+  sb += align256(kMaxVerifyK * cfg_.num_key_value_heads * kSmq2MaxBlks * 8u * 2u);    // decode_blk_scores (FP16)
+  sb += align256(kMaxVerifyK * cfg_.num_key_value_heads * 8u * 4u);                   // decode_head_max (i32)
   sb += align256(kMaxVerifyK * 2u * kMaxAttnSplits * 8u * 256u * 4u);  // split_o
   sb += align256(kMaxVerifyK * 2u * kMaxAttnSplits * 8u * 2u * 4u);    // split_ml
   sb += align256(C * 5u * H * 2u);                          // dspark_taps
@@ -827,7 +828,12 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
       as(max_q_groups * cfg_.num_key_value_heads * kMaxSparseSelBlks * 2u));
   d_attn_blk_counts_ =
       static_cast<std::uint16_t*>(as(max_q_groups * cfg_.num_key_value_heads * 2u));
-  d_decode_blk_scores_ = static_cast<float*>(as(cfg_.num_key_value_heads * 4096u * 4u));
+  d_attn_blk_mc_weight_ = static_cast<float*>(
+      as(max_q_groups * cfg_.num_key_value_heads * 4u));
+  d_decode_blk_scores_ = static_cast<std::uint16_t*>(
+      as(kMaxVerifyK * cfg_.num_key_value_heads * kSmq2MaxBlks * 8u * 2u));
+  d_decode_head_max_ =
+      static_cast<int*>(as(kMaxVerifyK * cfg_.num_key_value_heads * 8u * 4u));
   d_split_o_ = static_cast<float*>(as(kMaxVerifyK * 2u * kMaxAttnSplits * 8u * 256u * 4u));
   d_split_ml_ = static_cast<float*>(as(kMaxVerifyK * 2u * kMaxAttnSplits * 8u * 2u * 4u));
 
@@ -1128,8 +1134,9 @@ bool MiniCpmoEngine::prefill_range(int bank, const std::vector<std::uint32_t>& i
                 use_w4a4_dense ? nullptr : d_attn_o_raw_, use_w4a4_dense ? d_aux_fp4_ : nullptr,
                 use_w4a4_dense ? d_aux_sf_swz_ : nullptr, kW4A4ActInvG,
                 bk.fp8_layers[lw.full_idx], bk.fp8_valid_len, d_attn_blk_lists_, d_attn_blk_counts_,
-                kMaxSparseSelBlks, d_proj_big_, n, pos0, cfg_.num_attention_heads,
-                cfg_.num_key_value_heads, cfg_.attn_head_dim, force_dense_prefill_, stream);
+                d_attn_blk_mc_weight_, kMaxSparseSelBlks, d_proj_big_, n, pos0,
+                cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
+                force_dense_prefill_, stream);
           } else {
             launch_attn_prefill_bf16_tc(
                 d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], d_gdn_raw_or_gate_,
@@ -1404,10 +1411,10 @@ void MiniCpmoEngine::emit_decode_or_verify_step(int bank, std::uint32_t K, bool 
         if (!use_bf16_attn_ && bk.fp8_layers[lw.full_idx].k_fp8 != nullptr) {
           launch_attn_decode_gqa8_fp8_splitk(
               d_z_or_q_, bk.fp8_layers[lw.full_idx], d_gdn_raw_or_gate_, d_attn_o_raw_, d_split_o_,
-              d_split_ml_, d_decode_blk_scores_, d_attn_blk_lists_, d_attn_blk_counts_,
-              kMaxSparseSelBlks, K, d_step_pos_, cfg_.num_attention_heads,
-              cfg_.num_key_value_heads, cfg_.attn_head_dim, kMaxAttnSplits, force_dense_decode_,
-              stream);
+              d_split_ml_, d_decode_blk_scores_, d_decode_head_max_, d_attn_blk_lists_,
+              d_attn_blk_counts_, d_attn_blk_mc_weight_, kMaxSparseSelBlks, K, d_step_pos_,
+              cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
+              kMaxAttnSplits, force_dense_decode_, stream);
         } else {
           launch_attn_decode_gqa8_splitk(d_z_or_q_, bk.d_k_cache[lw.full_idx],
                                          bk.d_v_cache[lw.full_idx], d_gdn_raw_or_gate_,
@@ -1693,9 +1700,9 @@ bool MiniCpmoEngine::run_batched_decode_step(const int* banks, const std::uint32
         if (fp8_opt != nullptr) {
           launch_attn_decode_gqa8_fp8_splitk(
               q_r, *fp8_opt, gate_r, o_r, d_split_o_, d_split_ml_, d_decode_blk_scores_,
-              d_attn_blk_lists_, d_attn_blk_counts_, kMaxSparseSelBlks, 1u, pos_r,
-              cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
-              kMaxAttnSplits, force_dense_decode_, stream);
+              d_decode_head_max_, d_attn_blk_lists_, d_attn_blk_counts_, d_attn_blk_mc_weight_,
+              kMaxSparseSelBlks, 1u, pos_r, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+              cfg_.attn_head_dim, kMaxAttnSplits, force_dense_decode_, stream);
         } else {
           launch_attn_decode_gqa8_splitk(q_r, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx],
                                          gate_r, o_r, d_split_o_, d_split_ml_, 1u, pos_r,

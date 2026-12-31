@@ -163,8 +163,8 @@ if (K === "quad") {
     <div class="qt g" style="left:18px;top:16px"><b>FULL-DUPLEX</b> · 24 kHz Voice + &lt;1 ms Barge-In</div>
     <div class="qt m" style="right:18px;top:16px"><b>OMNI BLITZ</b> · HD Vision + Whisper-24L + 160+ tok/s</div>
     <div class="qt v" style="left:18px;bottom:16px"><b>LIVE FILM</b> · Real-Time HD Frame Reasoning</div>
-    <div class="qt" style="right:18px;bottom:16px"><b>262K CONTEXT</b> · 13.5K Prefill · 115 tok/s Decode</div>
-    <div class="qc"><div class="t">Spark<span>Omni</span></div><div class="s">Full-Duplex · 262K · 160+ tok/s · One DGX Spark</div></div>
+    <div class="qt" style="right:18px;bottom:16px"><b>262K SMQ2-8</b> · 12.9K → 8.5K Prefill · 88–122 tok/s Decode</div>
+    <div class="qc"><div class="t">Spark<span>Omni</span></div><div class="s">Full-Duplex · 262K SMQ2-8 · 159 tok/s · One DGX Spark</div></div>
   </div>`;
 } else if (K === "outro") {
   M.innerHTML = `<div class="outro">
@@ -172,8 +172,8 @@ if (K === "quad") {
     <h1>SparkOmni</h1>
     <div class="sub">Full-duplex <b>vision, speech &amp; 24 kHz voice</b> across <b>262K context</b> — 1× real time</div>
     <div class="row">
-      <div class="box"><div class="v" style="color:#3ee8ff">13.5K tok/s</div><div class="l">Flat Prefill to 262,144 · 6/6 NIAH</div></div>
-      <div class="box"><div class="v" style="color:#3dffa8">160+ tok/s</div><div class="l">DSpark-15 · 110+ tok/s Flat @ 262K</div></div>
+      <div class="box"><div class="v" style="color:#3ee8ff">12.9K tok/s</div><div class="l">SMQ2-8: 8.5K @ 262K (3.1× Dense) · 6/6 NIAH</div></div>
+      <div class="box"><div class="v" style="color:#3dffa8">159 tok/s</div><div class="l">DSpark-15 · 88/s @ 262K · 388/s Batched B=16</div></div>
       <div class="box"><div class="v" style="color:#ff57c8">23× RT</div><div class="l">24 kHz Voice · 6.8 ms Audio · 46 ms Vision</div></div>
     </div>
     <div class="url">github.com/Enntity/sparkomni</div>

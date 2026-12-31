@@ -12,17 +12,69 @@
 #include <mutex>
 
 #include "kernels/minicpmo_attn_fp8.cu"
+#include "kernels/minicpmo_smq2.cu"
 
 namespace glitter::minicpmo {
 namespace {
 
-void ensure_block_select_smem_attr() {
+void ensure_smq2_smem_attrs() {
   static std::once_flag once;
   std::call_once(once, []() {
-    cudaFuncSetAttribute(minicpmo_attn_block_select_64,
+    cudaFuncSetAttribute(minicpmo_smq2_decode_select,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(sizeof(BlockSelectSmem) + 1024u));
+                         static_cast<int>(sizeof(Smq2DecodeSelSmem) + 1024u));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_select,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2PrefillSelSmem) + 1024u));
   });
+}
+
+inline std::uint32_t smq2_budget_blks_cfg() {
+  static const std::uint32_t kVal = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_BUDGET_BLKS");
+    if (e && *e) {
+      int v = std::atoi(e);
+      if (v >= 256 && v <= 1024) return static_cast<std::uint32_t>(v);
+    }
+    return 1024u;  // 1,024 x 8 = 8,192 exact+MC tokens
+  }();
+  return kVal;
+}
+
+inline std::uint32_t smq2_mc_blks_cfg() {
+  static const std::uint32_t kVal = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_MC_BLKS");
+    if (e && *e) {
+      int v = std::atoi(e);
+      if (v >= 0 && v <= 256) return static_cast<std::uint32_t>(v);
+    }
+    return 128u;  // 128 x 8 = 1,024 deterministic stratified background tokens
+  }();
+  return kVal;
+}
+
+inline std::uint32_t smq2_local_blks_cfg() {
+  static const std::uint32_t kVal = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_LOCAL_BLKS");
+    if (e && *e) {
+      int v = std::atoi(e);
+      if (v >= 16 && v <= 256) return static_cast<std::uint32_t>(v);
+    }
+    return 64u;  // 64 x 8 = 512 exact local tokens
+  }();
+  return kVal;
+}
+
+inline std::uint32_t smq2_prefill_thresh_cfg() {
+  static const std::uint32_t kVal = []() -> std::uint32_t {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_PREFILL_THRESH");
+    if (e && *e) {
+      int v = std::atoi(e);
+      if (v >= 1024) return static_cast<std::uint32_t>(v);
+    }
+    return 16384u;  // Keep <= 16K prefill 100% exact Dense FP8 (already 12.3-12.9K tok/s!)
+  }();
+  return kVal;
 }
 
 __constant__ float c_mrope_inv_freq[64];
@@ -256,12 +308,13 @@ void launch_attn_qkv_norm_mrope_cache(
              do_fp8 ? fp8_opt->k_scale : nullptr, do_fp8 ? fp8_opt->v_scale : nullptr,
              do_fp8 ? fp8_opt->fp8_stride_blks : 0u, num_tokens, nq, nkv, rotary_dim, eps);
 
-  // Maintain 64-token bounding boxes across newly completed 64-tok boundaries during decode/verify!
-  if (do_fp8 && d_step_pos != nullptr && fp8_opt->k_mid_fp8 != nullptr) {
-    launch_pdl(minicpmo_kv_block_bounds_update_tail, dim3(1u, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
-               static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_opt->k_mid_fp8,
-               fp8_opt->k_rad_fp8, fp8_opt->k_mid_scale, fp8_opt->k_rad_scale, d_step_pos,
-               num_tokens, nkv, fp8_opt->blk64_stride);
+  // Maintain per-token Q2_g32 + 4-token K_mean4 summaries across decode/verify steps!
+  if (do_fp8 && d_step_pos != nullptr && fp8_opt->k_q2 != nullptr &&
+      fp8_opt->k_mid_fp8 != nullptr) {
+    launch_pdl(minicpmo_kv_smq2_update_tail, dim3(5u, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
+               static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_opt->k_q2, fp8_opt->k_q2_sc,
+               fp8_opt->k_mid_fp8, fp8_opt->k_mid_scale, d_step_pos, num_tokens, nkv,
+               fp8_opt->blk64_stride);
   }
 }
 
@@ -278,14 +331,12 @@ void launch_attn_sync_fp8_kv(const void* k_cache_bf16, const void* v_cache_bf16,
                static_cast<const __nv_bfloat16*>(v_cache_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
                fp8_view.k_scale, fp8_view.v_scale, b4_start, seq_len, nkv,
                fp8_view.fp8_stride_blks);
-  }
-  const std::uint32_t b64_start = valid_len >> 6;
-  const std::uint32_t b64_end = (seq_len + 63u) >> 6;
-  if (b64_end > b64_start && fp8_view.k_mid_fp8 != nullptr) {
-    launch_pdl(minicpmo_kv_block_bounds_64, dim3(b64_end - b64_start, nkv, 1u), dim3(256u, 1u, 1u),
-               0u, s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_mid_fp8,
-               fp8_view.k_rad_fp8, fp8_view.k_mid_scale, fp8_view.k_rad_scale, b64_start, seq_len,
-               nkv, fp8_view.blk64_stride);
+    if (fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+      launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
+                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2,
+                 fp8_view.k_q2_sc, fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, seq_len, nkv,
+                 fp8_view.blk64_stride);
+    }
   }
 }
 
@@ -294,16 +345,16 @@ void launch_attn_prefill_fp8_tc(
     void* o_bf16_opt, std::uint8_t* o_fp4_opt, std::uint8_t* o_sf_swz_opt, float inv_g_a,
     const AttnFp8BankLayerView& fp8_view, std::uint32_t fp8_valid_len,
     std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
-    std::uint32_t blk_list_stride, void* o_raw_tmp_bf16, std::uint32_t num_tokens,
-    std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv, std::uint32_t head_dim,
-    bool force_dense, void* stream) {
+    float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, void* o_raw_tmp_bf16,
+    std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
+    std::uint32_t head_dim, bool force_dense, void* stream) {
   if (num_tokens == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total = start_pos + num_tokens;
   const std::uint32_t upd_from = std::min(start_pos, fp8_valid_len);
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-  // 1. Incremental persistent FP8 KV update: ONLY quantize `[upd_from .. total)`!
+  // 1. Incremental persistent FP8 KV + Q2_g32 + K_mean4 update for `[upd_from .. total)`!
   const std::uint32_t b4_start = upd_from >> 2;
   const std::uint32_t b4_end = (total + 3u) >> 2;
   if (b4_end > b4_start) {
@@ -312,73 +363,55 @@ void launch_attn_prefill_fp8_tc(
                static_cast<const __nv_bfloat16*>(v_cache_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
                fp8_view.k_scale, fp8_view.v_scale, b4_start, total, nkv,
                fp8_view.fp8_stride_blks);
-  }
-
-  // 2. Incremental 64-token KV bounding-box summaries (`K_mid`, `K_rad`) for `[upd_from .. total)`!
-  const std::uint32_t b64_start = upd_from >> 6;
-  const std::uint32_t b64_end = (total + 63u) >> 6;
-  if (b64_end > b64_start && fp8_view.k_mid_fp8 != nullptr) {
-    launch_pdl(minicpmo_kv_block_bounds_64, dim3(b64_end - b64_start, nkv, 1u), dim3(256u, 1u, 1u),
-               0u, s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_mid_fp8,
-               fp8_view.k_rad_fp8, fp8_view.k_mid_scale, fp8_view.k_rad_scale, b64_start, total,
-               nkv, fp8_view.blk64_stride);
-  }
-
-  // Runtime sparse budget tunables (defaults: 4 sink + 28 local + 32 top-K distant = 64 blks = 4096 toks!)
-  static const std::uint32_t kSinkBlks = 4u;
-  static const std::uint32_t kLocalBlks = []() -> std::uint32_t {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_LOCAL");
-    if (e && *e) {
-      int v = std::atoi(e);
-      if (v >= 4 && v <= 64) return static_cast<std::uint32_t>(v);
+    if (fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+      launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
+                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2,
+                 fp8_view.k_q2_sc, fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, total, nkv,
+                 fp8_view.blk64_stride);
     }
-    return 28u;
-  }();
-  static const std::uint32_t kTopKDist = []() -> std::uint32_t {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_TOPK");
-    if (e && *e) {
-      int v = std::atoi(e);
-      if (v >= 4 && v <= 64) return static_cast<std::uint32_t>(v);
-    }
-    return 32u;
-  }();
-  static const float kRadWeight = []() -> float {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_RAD_WEIGHT");
-    if (e && *e) return std::strtof(e, nullptr);
-    return 1.0f;
-  }();
-
-  const std::uint32_t total_blks = (total + 63u) >> 6;
-  const std::uint32_t sparse_budget_blks = kSinkBlks + kLocalBlks + kTopKDist;
-  const bool use_sparse = (!force_dense) && (num_tokens >= 64u) &&
-                          (total_blks > sparse_budget_blks) && (fp8_view.k_mid_fp8 != nullptr) &&
-                          (blk_lists_scratch != nullptr) && (blk_counts_scratch != nullptr) &&
-                          (sparse_budget_blks <= blk_list_stride);
-
-  if (use_sparse) {
-    ensure_block_select_smem_attr();
-    const std::uint32_t num_q_groups = (num_tokens + 31u) >> 5;
-    launch_pdl(minicpmo_attn_block_select_64, dim3(num_q_groups, nkv, 1u), dim3(256u, 1u, 1u),
-               sizeof(BlockSelectSmem), s, static_cast<const __nv_bfloat16*>(q_bf16),
-               fp8_view.k_mid_fp8, fp8_view.k_rad_fp8, fp8_view.k_mid_scale, fp8_view.k_rad_scale,
-               blk_lists_scratch, blk_counts_scratch, num_tokens, start_pos, nq, nkv,
-               fp8_view.blk64_stride, blk_list_stride, kSinkBlks, kLocalBlks, kTopKDist,
-               inv_sqrt_d, kRadWeight);
   }
+
+  const std::uint32_t kSinkBlks = 16u;  // 128 tok
+  const std::uint32_t kLocalBlks = smq2_local_blks_cfg();
+  const std::uint32_t kBudgetBlks = smq2_budget_blks_cfg();
+  const std::uint32_t kMcBlks = smq2_mc_blks_cfg();
+  const std::uint32_t kPrefillDenseThresh = smq2_prefill_thresh_cfg();
+
+  const std::uint32_t total_blks8 = (total + 7u) >> 3;
+  const bool use_smq2 = (!force_dense) && (num_tokens >= 64u) && (total > kPrefillDenseThresh) &&
+                        (total_blks8 > kBudgetBlks) && (fp8_view.k_mid_fp8 != nullptr) &&
+                        (blk_lists_scratch != nullptr) && (blk_counts_scratch != nullptr) &&
+                        (blk_mc_weight_scratch != nullptr) && (kBudgetBlks <= blk_list_stride);
 
   if (num_tokens >= 64u) {
-    // 16-token-tiled (128 M-rows/CTA) SM121 FP8 FlashAttention-2 with optional block-sparse
-    // indirection AND zero-SMEM fused `O * sigmoid(gate) -> NVFP4 + 128x4 swz` epilogue!
     const bool fuse_fp4 = (o_fp4_opt != nullptr && o_sf_swz_opt != nullptr && gate_bf16 != nullptr);
     const std::uint32_t m_pad = fuse_fp4 ? ((num_tokens + 127u) & ~127u) : num_tokens;
-    launch_pdl(minicpmo_prefill_attn_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
-               dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8,
-               fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
-               static_cast<const __nv_bfloat16*>(gate_bf16),
-               static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
-               fuse_fp4 ? o_sf_swz_opt : nullptr, use_sparse ? blk_lists_scratch : nullptr,
-               use_sparse ? blk_counts_scratch : nullptr, num_tokens, m_pad, start_pos, nq, nkv,
-               fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+    if (use_smq2) {
+      ensure_smq2_smem_attrs();
+      const std::uint32_t num_q_tiles = (num_tokens + 15u) >> 4;
+      launch_pdl(minicpmo_smq2_prefill_select, dim3(num_q_tiles, nkv, 1u), dim3(256u, 1u, 1u),
+                 sizeof(Smq2PrefillSelSmem), s, static_cast<const __nv_bfloat16*>(q_bf16),
+                 fp8_view.k_mid_fp8, fp8_view.k_mid_scale, blk_lists_scratch, blk_counts_scratch,
+                 blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
+                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, inv_sqrt_d);
+      launch_pdl(minicpmo_smq2_prefill_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                 dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                 fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                 static_cast<const __nv_bfloat16*>(gate_bf16),
+                 static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
+                 fuse_fp4 ? o_sf_swz_opt : nullptr, blk_lists_scratch, blk_counts_scratch,
+                 blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq, nkv,
+                 fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+    } else {
+      // Exact 16-token-tiled SM121 Dense FP8 FlashAttention-2 + fused NVFP4 epilogue
+      launch_pdl(minicpmo_prefill_attn_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                 dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
+                 fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                 static_cast<const __nv_bfloat16*>(gate_bf16),
+                 static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
+                 fuse_fp4 ? o_sf_swz_opt : nullptr, nullptr, nullptr, num_tokens, m_pad, start_pos,
+                 nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+    }
     if (!fuse_fp4 && o_bf16_opt != nullptr) {
       launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_bf16_opt,
                                    num_tokens * nq * head_dim, stream);
@@ -428,70 +461,71 @@ void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,
 
 void launch_attn_decode_gqa8_fp8_splitk(
     const void* q_bf16, const AttnFp8BankLayerView& fp8_view, const void* gate_bf16, void* o_bf16,
-    float* split_o_f32, float* split_ml_f32, float* blk_scores_f32, std::uint16_t* blk_lists_scratch,
-    std::uint16_t* blk_counts_scratch, std::uint32_t blk_list_stride, std::uint32_t num_rows,
+    float* split_o_f32, float* split_ml_f32, std::uint16_t* blk_scores_h16, int* head_max_i32,
+    std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
+    float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, std::uint32_t num_rows,
     const std::uint32_t* d_step_pos, std::uint32_t nq, std::uint32_t nkv, std::uint32_t head_dim,
     std::uint32_t max_splits, bool force_dense, void* stream) {
   if (num_rows == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-  static const std::uint32_t kSinkBlks = 4u;
-  static const std::uint32_t kLocalBlks = []() -> std::uint32_t {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_LOCAL");
-    if (e && *e) {
-      int v = std::atoi(e);
-      if (v >= 4 && v <= 64) return static_cast<std::uint32_t>(v);
-    }
-    return 28u;
-  }();
-  static const std::uint32_t kTopKDist = []() -> std::uint32_t {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_TOPK");
-    if (e && *e) {
-      int v = std::atoi(e);
-      if (v >= 4 && v <= 64) return static_cast<std::uint32_t>(v);
-    }
-    return 32u;
-  }();
-  static const float kRadWeight = []() -> float {
-    const char* e = std::getenv("GLITTER_MINICPMO_SPARSE_RAD_WEIGHT");
-    if (e && *e) return std::strtof(e, nullptr);
-    return 1.0f;
-  }();
-
-  const std::uint32_t budget_blks = kSinkBlks + kLocalBlks + kTopKDist;
-  const bool can_sparse = (!force_dense) && (fp8_view.k_mid_fp8 != nullptr) &&
-                          (blk_scores_f32 != nullptr) && (blk_lists_scratch != nullptr) &&
-                          (blk_counts_scratch != nullptr) && (budget_blks <= blk_list_stride);
-
-  if (can_sparse) {
-    // 48-CTA bounding-box scorer + 2-CTA Top-K merge (both early-exit in 10 ns when seq <= 4096!)
-    launch_pdl(minicpmo_decode_blk_score_64, dim3(24u, nkv, 1u), dim3(128u, 1u, 1u), 0u, s,
-               static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_mid_fp8, fp8_view.k_rad_fp8,
-               fp8_view.k_mid_scale, fp8_view.k_rad_scale, blk_scores_f32, d_step_pos, num_rows,
-               nq, nkv, fp8_view.blk64_stride, kSinkBlks, kLocalBlks, kTopKDist, inv_sqrt_d,
-               kRadWeight);
-    launch_pdl(minicpmo_decode_blk_topk_merge, dim3(1u, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
-               blk_scores_f32, blk_lists_scratch, blk_counts_scratch, d_step_pos, num_rows,
-               blk_list_stride, kSinkBlks, kLocalBlks, kTopKDist);
-  }
+  const std::uint32_t kSinkBlks = 16u;  // 128 tok
+  const std::uint32_t kLocalBlks = smq2_local_blks_cfg();
+  const std::uint32_t kBudgetBlks = smq2_budget_blks_cfg();
+  const std::uint32_t kMcBlks = smq2_mc_blks_cfg();
 
   const std::uint32_t num_pairs = (num_rows + 1u) >> 1;
   const std::uint32_t base_ctas = std::max(1u, num_pairs * nkv);
   const std::uint32_t num_splits =
       std::clamp((96u + base_ctas - 1u) / base_ctas, 1u, std::max(1u, max_splits));
-  const std::uint32_t force_dense_u32 = can_sparse ? 0u : 1u;
+  const std::uint32_t score_base_ctas = std::max(1u, num_rows * nkv);
+  const std::uint32_t score_splits =
+      std::clamp((96u + score_base_ctas - 1u) / score_base_ctas, 1u, std::max(1u, max_splits));
 
-  launch_pdl(minicpmo_decode_attn_gqa8_fp8_splitk, dim3(num_splits, num_pairs, nkv),
-             dim3(128u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8,
-             fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, split_o_f32,
-             split_ml_f32, d_step_pos, num_rows, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride,
-             num_splits, budget_blks, force_dense_u32, inv_sqrt_d);
+  const bool can_smq2 = (!force_dense) && (fp8_view.k_q2 != nullptr) &&
+                        (fp8_view.k_q2_sc != nullptr) && (blk_scores_h16 != nullptr) &&
+                        (head_max_i32 != nullptr) && (blk_lists_scratch != nullptr) &&
+                        (blk_counts_scratch != nullptr) && (blk_mc_weight_scratch != nullptr) &&
+                        (kBudgetBlks <= blk_list_stride);
 
-  launch_pdl(minicpmo_decode_attn_gqa8_fp8_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u,
-             s, split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
-             static_cast<__nv_bfloat16*>(o_bf16), d_step_pos, num_rows, nq, nkv, num_splits,
-             budget_blks, force_dense_u32);
+  if (can_smq2) {
+    ensure_smq2_smem_attrs();
+    auto* scores_h16 = reinterpret_cast<__half*>(blk_scores_h16);
+    // Pass 1: 96-CTA per-token Q2_g32 __dp4a scan (~72 B/tok) + deterministic Top-K & Stratified MC!
+    // Early-exits in ~10 ns whenever `seq_len <= kBudgetBlks * 8` (exact dense below 8K!).
+    launch_pdl(minicpmo_smq2_decode_init, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0u, s,
+               head_max_i32, d_step_pos, num_rows, nkv, kBudgetBlks, 0u);
+    launch_pdl(minicpmo_q2_decode_score, dim3(score_splits, num_rows, nkv), dim3(256u, 1u, 1u), 0u,
+               s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
+               scores_h16, head_max_i32, d_step_pos, num_rows, nq, nkv, fp8_view.blk64_stride,
+               kBudgetBlks, 0u, inv_sqrt_d);
+    launch_pdl(minicpmo_smq2_decode_select, dim3(num_pairs, nkv, 1u), dim3(256u, 1u, 1u),
+               sizeof(Smq2DecodeSelSmem), s, scores_h16, head_max_i32, blk_lists_scratch,
+               blk_counts_scratch, blk_mc_weight_scratch, d_step_pos, num_rows, nkv,
+               blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, 0u);
+    // Pass 2: Single-pass exact FP8 + Stratified-MC Split-K + Combine (zero Phase B!)
+    launch_pdl(minicpmo_smq2_decode_splitk, dim3(num_splits, num_pairs, nkv), dim3(128u, 1u, 1u),
+               0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+               fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, blk_counts_scratch,
+               blk_mc_weight_scratch, split_o_f32, split_ml_f32, d_step_pos, num_rows, nq, nkv,
+               fp8_view.fp8_stride_blks, blk_list_stride, num_splits, kBudgetBlks, 0u, inv_sqrt_d);
+    launch_pdl(minicpmo_smq2_decode_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u), 0u, s,
+               split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+               static_cast<__nv_bfloat16*>(o_bf16), blk_counts_scratch, d_step_pos, num_rows, nq,
+               nkv, num_splits, kBudgetBlks, 0u);
+  } else {
+    // Exact full-context Dense FP8 Split-K (zero extra launches, bit-identical to Dense baseline)
+    launch_pdl(minicpmo_decode_attn_gqa8_fp8_splitk, dim3(num_splits, num_pairs, nkv),
+               dim3(128u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8,
+               fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale, blk_lists_scratch, split_o_f32,
+               split_ml_f32, d_step_pos, num_rows, nq, nkv, fp8_view.fp8_stride_blks,
+               blk_list_stride, num_splits, kBudgetBlks, 1u, inv_sqrt_d);
+    launch_pdl(minicpmo_decode_attn_gqa8_fp8_combine, dim3(nq, num_rows, 1u), dim3(256u, 1u, 1u),
+               0u, s, split_o_f32, split_ml_f32, static_cast<const __nv_bfloat16*>(gate_bf16),
+               static_cast<__nv_bfloat16*>(o_bf16), d_step_pos, num_rows, nq, nkv, num_splits,
+               kBudgetBlks, 1u);
+  }
 }
 
 void launch_attn_decode_gqa8_splitk(const void* q_bf16, const void* k_cache_bf16,

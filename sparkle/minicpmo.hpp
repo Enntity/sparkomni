@@ -156,7 +156,8 @@ class MiniCpmoEngine {
   static constexpr std::uint32_t kMaxAttnSplits = 48u;
   static constexpr std::uint32_t kNumGdnLayers = 30u;
   static constexpr std::uint32_t kNumFullLayers = 10u;
-  static constexpr std::uint32_t kMaxSparseSelBlks = 128u;
+  static constexpr std::uint32_t kMaxSparseSelBlks = 1024u;  // 1,024 * 8 = 8,192 exact+MC tokens
+  static constexpr std::uint32_t kSmq2MaxBlks = 32768u;      // 32,768 * 8 = 262,144 tokens
 
   /// CPU-decoded multimodal media attachments (safe to build concurrently on HTTP threads).
   struct DecodedChatMedia {
@@ -335,9 +336,9 @@ class MiniCpmoEngine {
   [[nodiscard]] const char* attention_mode() const noexcept {
     if (use_bf16_attn_) return "bf16";
     if (force_dense_prefill_ && force_dense_decode_) return "dense_fp8";
-    if (force_dense_prefill_) return "dense_prefill_exp_sparse_decode_fp8";
-    if (force_dense_decode_) return "exp_sparse_prefill_dense_decode_fp8";
-    return "experimental_sparse_fp8";
+    if (force_dense_prefill_) return "dense_prefill_smq2_decode_fp8";
+    if (force_dense_decode_) return "smq2_prefill_dense_decode_fp8";
+    return "smq2_fp8";
   }
 
  private:
@@ -393,7 +394,7 @@ class MiniCpmoEngine {
     void* d_k_cache[kNumFullLayers]{};
     void* d_v_cache[kNumFullLayers]{};
 
-    // Persistent incremental FP8 KV shadow + 64-tok bounding-box summaries (O(L) long-ctx prefill)
+    // Persistent incremental FP8 KV shadow + Q2_g32 / K_mean4 SMQ2-8 index (O(L) long-ctx attention)
     void* d_fp8_kv_slab{nullptr};
     std::uint32_t fp8_valid_len{0};
     AttnFp8BankLayerView fp8_layers[kNumFullLayers]{};
@@ -462,8 +463,8 @@ class MiniCpmoEngine {
   bool allow_cuda_graphs_{true};
   bool gdn_h_bf16_{true};
   bool use_bf16_attn_{false};
-  bool force_dense_prefill_{true};
-  bool force_dense_decode_{true};
+  bool force_dense_prefill_{false};
+  bool force_dense_decode_{false};
   int num_banks_{1};
   std::size_t weight_bytes_{0};
   std::size_t kv_bytes_{0};
@@ -534,12 +535,14 @@ class MiniCpmoEngine {
   std::uint32_t* d_tc3_ws_{nullptr};
   void* d_tc3_act_{nullptr};          // [(64*8 + 64), 512] BF16
 
-  // FullAttn block-sparse selection scratch + Split-K decode scratch
+  // FullAttn SMQ2-8 selection scratch + Split-K decode scratch
   std::uint16_t* d_attn_blk_lists_{nullptr};
   std::uint16_t* d_attn_blk_counts_{nullptr};
-  float* d_decode_blk_scores_{nullptr};  // [nkv, 4096] FP32
-  float* d_split_o_{nullptr};            // [16, 2, 48, 8, 256]
-  float* d_split_ml_{nullptr};           // [16, 2, 48, 8, 2]
+  float* d_attn_blk_mc_weight_{nullptr};          // [max_q_tiles16, nkv]
+  std::uint16_t* d_decode_blk_scores_{nullptr};   // [kMaxVerifyK, nkv, 32768, 8] FP16
+  int* d_decode_head_max_{nullptr};               // [kMaxVerifyK, nkv, 8] ordered FP32 atomicMax
+  float* d_split_o_{nullptr};                     // [16, 2, 48, 8, 256]
+  float* d_split_ml_{nullptr};                    // [16, 2, 48, 8, 2]
 
   // DSpark 5-tap capture buffer `[chunk, 5 * 2048]` BF16 + TTS hidden capture `[512, 2048]` BF16
   void* d_dspark_taps_{nullptr};

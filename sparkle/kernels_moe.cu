@@ -59,6 +59,9 @@ __global__ void __launch_bounds__(256) minicpmo_router_softmax_topk_kernel(
   const float* row = logits + static_cast<std::size_t>(t) * num_experts;
 
   __shared__ float s_red[8];
+  __shared__ float s_red_sum[8];
+  __shared__ float s_row_max;
+  __shared__ float s_inv_sum;
   __shared__ float s_best_v[8];
   __shared__ std::uint32_t s_best_i[8];
   __shared__ std::uint32_t s_pick_id[16];
@@ -79,26 +82,26 @@ __global__ void __launch_bounds__(256) minicpmo_router_softmax_topk_kernel(
       v = fmaxf(v, __shfl_xor_sync(0xFFu, v, 4));
       v = fmaxf(v, __shfl_xor_sync(0xFFu, v, 2));
       v = fmaxf(v, __shfl_xor_sync(0xFFu, v, 1));
-      if (tid == 0u) s_red[0] = v;
+      if (tid == 0u) s_row_max = v;
     }
     __syncthreads();
-    const float row_max = s_red[0];
+    const float row_max = s_row_max;
 
     float p = valid ? __expf(raw - row_max) : 0.0f;
     float sm = p;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);
-    if (lane == 0u) s_red[warp] = sm;
+    if (lane == 0u) s_red_sum[warp] = sm;
     __syncthreads();
     if (tid < 8u) {
-      float v = s_red[tid];
+      float v = s_red_sum[tid];
       v += __shfl_xor_sync(0xFFu, v, 4);
       v += __shfl_xor_sync(0xFFu, v, 2);
       v += __shfl_xor_sync(0xFFu, v, 1);
-      if (tid == 0u) s_red[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+      if (tid == 0u) s_inv_sum = (v > 0.0f) ? (1.0f / v) : 0.0f;
     }
     __syncthreads();
-    p = valid ? (p * s_red[0]) : -FLT_MAX;
+    p = valid ? (p * s_inv_sum) : -FLT_MAX;
 
     if (top_k <= 8u) {
       // Fast 1-sync warp-level top-K: each of the 8 warps extracts its own top-K in registers
@@ -424,7 +427,10 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
   constexpr std::uint32_t H = 2048u;
   const std::uint32_t c = tid * 8u;
   const std::size_t row_off = static_cast<std::size_t>(token) * H + c;
-  __shared__ float s_red[8];
+  __shared__ float s_red_gate[8];
+  __shared__ float s_gate_scale;
+  __shared__ float s_red_rms[8];
+  __shared__ float s_inv_rms;
 
   // 1. Shared expert sigmoid gate.
   float scale = 1.0f;
@@ -442,17 +448,17 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-    if (lane == 0u) s_red[warp] = dot;
+    if (lane == 0u) s_red_gate[warp] = dot;
     __syncthreads();
     if (tid < 8u) {
-      float tot = s_red[tid];
+      float tot = s_red_gate[tid];
       tot += __shfl_xor_sync(0xFFu, tot, 4);
       tot += __shfl_xor_sync(0xFFu, tot, 2);
       tot += __shfl_xor_sync(0xFFu, tot, 1);
-      if (tid == 0u) s_red[0] = 1.0f / (1.0f + __expf(-tot));
+      if (tid == 0u) s_gate_scale = 1.0f / (1.0f + __expf(-tot));
     }
     __syncthreads();
-    scale = s_red[0];
+    scale = s_gate_scale;
   }
 
   // 2. Weighted top-K routed expert unpermute reduction.
@@ -510,17 +516,17 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
   if (next_norm_w == nullptr) return;
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-  if (lane == 0u) s_red[warp] = sq;
+  if (lane == 0u) s_red_rms[warp] = sq;
   __syncthreads();
   if (tid < 8u) {
-    float tot = s_red[tid];
+    float tot = s_red_rms[tid];
     tot += __shfl_xor_sync(0xFFu, tot, 4);
     tot += __shfl_xor_sync(0xFFu, tot, 2);
     tot += __shfl_xor_sync(0xFFu, tot, 1);
-    if (tid == 0u) s_red[0] = rsqrtf(tot * (1.0f / 2048.0f) + rms_eps);
+    if (tid == 0u) s_inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + rms_eps);
   }
   __syncthreads();
-  const float inv_rms = s_red[0];
+  const float inv_rms = s_inv_rms;
 
   const uint4 nwr = *reinterpret_cast<const uint4*>(next_norm_w + c);
   const auto* nwb = reinterpret_cast<const __nv_bfloat162*>(&nwr);
@@ -988,33 +994,36 @@ __global__ void __launch_bounds__(128, 4) minicpmo_router_k1_gemv_softmax_topk_k
   float mx = fmaxf(r0, r1);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-  __shared__ float s_red[4];
-  if (lane == 0u) s_red[warp] = mx;
+  __shared__ float s_red_mx[4];
+  __shared__ float s_row_max;
+  __shared__ float s_red_sm[4];
+  __shared__ float s_inv_sum;
+  if (lane == 0u) s_red_mx[warp] = mx;
   __syncthreads();
   if (tid < 4u) {
-    float v = s_red[tid];
+    float v = s_red_mx[tid];
     v = fmaxf(v, __shfl_xor_sync(0xFu, v, 2));
     v = fmaxf(v, __shfl_xor_sync(0xFu, v, 1));
-    if (tid == 0u) s_red[0] = v;
+    if (tid == 0u) s_row_max = v;
   }
   __syncthreads();
-  const float row_max = s_red[0];
+  const float row_max = s_row_max;
 
   float p0 = __expf(r0 - row_max);
   float p1 = __expf(r1 - row_max);
   float sm = p0 + p1;
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xFFFFFFFFu, sm, off);
-  if (lane == 0u) s_red[warp] = sm;
+  if (lane == 0u) s_red_sm[warp] = sm;
   __syncthreads();
   if (tid < 4u) {
-    float v = s_red[tid];
+    float v = s_red_sm[tid];
     v += __shfl_xor_sync(0xFu, v, 2);
     v += __shfl_xor_sync(0xFu, v, 1);
-    if (tid == 0u) s_red[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+    if (tid == 0u) s_inv_sum = (v > 0.0f) ? (1.0f / v) : 0.0f;
   }
   __syncthreads();
-  const float inv_s = s_red[0];
+  const float inv_s = s_inv_sum;
   p0 *= inv_s;
   p1 *= inv_s;
 

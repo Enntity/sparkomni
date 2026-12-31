@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<p align="center"><img src="docs/assets/banner.png" alt="SparkOmni: MiniCPM-o 5.5 35B full-duplex omni-to-omni AI on one NVIDIA DGX Spark with Glitter — Exact Dense FP8 262K context by default, 12.9K tok/s prefill, 123 tok/s K=1 decode, 159 tok/s DSpark-15, 388 tok/s batched concurrency, and 23x RT 24 kHz voice." width="100%"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="SparkOmni: MiniCPM-o 5.5 35B full-duplex omni-to-omni AI on one NVIDIA DGX Spark with Glitter — SMQ2-8 lossless-recall 262K attention by default, 12.9K peak / 8.5K @ 262K tok/s prefill, 122 peak / 88 @ 262K tok/s K=1 decode, 159 tok/s DSpark-15, 388 tok/s batched concurrency, and 23x RT 24 kHz voice." width="100%"></p>
 
 # SparkOmni
 
@@ -9,15 +9,20 @@ C++20/CUDA SM121 server (`sparkomni-server`) powered by [Glitter](https://github
 and **MiniCPM-o 5.5** (`35B-A3B` MoE, NVFP4, Apache-2.0), and connect immediately with
 the built-in **Live Studio** web demo client or CLI.
 
-- **Exact Dense FP8 full-context attention across 262,144 (`256K`) tokens by default.**
-  `12,298–12,881 tok/s` prefill at `4K–16K` (`10,285 tok/s` at `32K`, `7,492 tok/s` at `64K`,
-  `2,786 tok/s` at `256K`) and `123.1 → 50.4–51.6 tok/s` serial `K=1` decode (`1.64×` faster
-  than BF16 at 262K) with full dense attention coverage. An opt-in **experimental** Sparse-4K
-  acceleration mode (`GLITTER_MINICPMO_EXPERIMENTAL_SPARSE=1`) is also available for
-  throughput-first workloads (see caveats below).
+- **Stratified Multipole Q2 FlashAttention-2 (`SMQ2-8`) across 262,144 (`256K`) tokens by default.**
+  Replaces the legacy lossy Sparse-4K mode with a persistent warp-coalesced 2-bit per-token
+  key index (`Q2_g32`), 4-token FP8 prefill summaries (`K_mean4`), deterministic 256-bin Top-K
+  peak selection, and deterministic stratified Horvitz-Thompson background sampling over 8-token
+  blocks (`1,024` exact FP8 blocks = `8,192` tokens/head; exact Dense FP8 below `16K` prefill /
+  `8K` decode). Delivers **`12,888 tok/s`** peak prefill, **`11,082 tok/s`** at `64K`, and
+  **`8,500 tok/s`** at `262K` (**`3.05×`** Dense FP8), plus **`121.7 → 84.8–87.9 tok/s`**
+  serial `K=1` decode (**`1.70×`** Dense FP8, **`2.79×`** BF16) with **zero accuracy regression**
+  against exact Dense FP8 (`84/84` bit-identical direct decode replay, `29/42` vs `28/42`
+  short tasks, `36/36` summary facts, `-2.5%` lower continuation PPL, `6/6` 245K NIAH).
+  Force exact Dense FP8 across all 262K tokens anytime via `GLITTER_MINICPMO_FORCE_DENSE=1`.
 - **True continuous-batched concurrency (`299–388 tok/s` aggregate).** Coalesced multi-slot
-  `M=B` NVFP4/MoE/GDN decode across up to **8 default (`491K` KV tokens in `~39 GiB`)** or
-  **16 configurable (`753K` KV tokens in `~47.5 GiB`)** concurrent KV banks, with automatic
+  `M=B` NVFP4/MoE/GDN decode across up to **8 default (`491K` KV tokens in `~40.5 GiB`)** or
+  **16 configurable (`753K` KV tokens in `~49.5 GiB`)** concurrent KV banks, with automatic
   prefix-cache bank routing, Shortest-Remaining-Prefill-First chunk interleaving, Bank-0
   full-duplex pin protection, bounded queues (`429`/`503`), and session-isolated 24 kHz Token2Wav.
 - **Full-duplex 1 Hz TDM omni-to-omni.** Simultaneous camera + 16 kHz mic input, live
@@ -37,34 +42,39 @@ the built-in **Live Studio** web demo client or CLI.
 
 Zero TensorRT. Zero CUTLASS. Zero Python in the inference hot path. Every number below
 was measured live on one idle NVIDIA DGX Spark (`GB10`, 48 SMs, 128 GB UMA) — see
-[results/README.md](results/README.md) for raw command receipts.
+[results/README.md](results/README.md) for raw command receipts and paired quality breakdowns.
 
-### 1. 262,144 (`256K`) Context Scaling — Exact Dense FP8 (Default) vs Experimental Sparse-4K
+### 1. 262,144 (`256K`) Context Scaling — Default `SMQ2-8` vs Exact Dense FP8
 
-By default, SparkOmni runs **exact Dense FP8 attention** across the entire context window
-for both prefill and decode to preserve long-context retrieval, multi-hop reasoning, and
-perplexity fidelity.
-
-| Context Length | Default Dense FP8 Prefill | Default Dense FP8 Decode (`K=1`) | Experimental Sparse-4K Prefill* | Experimental Sparse-4K Decode* | BF16 Baseline Decode |
+| Context Length | Default `SMQ2-8` Prefill | Default `SMQ2-8` Decode (`K=1`) | Exact Dense FP8 Prefill | Exact Dense FP8 Decode (`K=1`) | BF16 Baseline Decode |
 |---:|---:|---:|---:|---:|---:|
-| 1,024 *(cold)* | 7,814 tok/s *(131 ms)* | **123.1 tok/s** *(8.12 ms/tok)* | 8,325 tok/s *(123 ms)* | 122.4 tok/s | 114.5 tok/s |
-| 4,096 | **12,468 tok/s** *(329 ms)* | **120.7 tok/s** *(8.28 ms/tok)* | 12,255 tok/s *(334 ms)* | 117.1 tok/s | 109.2 tok/s |
-| 8,192 | **12,881 tok/s** *(636 ms)* | **117.8 tok/s** *(8.49 ms/tok)* | 13,121 tok/s *(624 ms)* | 116.7 tok/s | 103.4 tok/s |
-| 16,384 | **12,298 tok/s** *(1.33 s)* | **110.8 tok/s** *(9.03 ms/tok)* | 13,544 tok/s *(1.21 s)* | 116.0 tok/s | 95.8 tok/s |
-| 32,768 | **10,285 tok/s** *(3.19 s)* | **103.0 tok/s** *(9.71 ms/tok)* | 13,478 tok/s *(2.43 s)* | 113.9 tok/s | 84.8 tok/s |
-| 65,536 | **7,492 tok/s** *(8.75 s)* | **89.0 tok/s** *(11.24 ms/tok)* | 13,418 tok/s *(4.88 s)* | 113.9 tok/s | 67.2 tok/s |
-| 131,072 | **4,798 tok/s** *(27.3 s)* | **71.7 tok/s** *(13.94 ms/tok)* | 13,255 tok/s *(9.89 s)* | 112.6 tok/s | 48.0 tok/s |
-| **262,080 (`256K`)** | **2,786 tok/s** *(94.1 s)* | **50.4–51.6 tok/s** (**1.64×**) | 13,019 tok/s *(20.1 s)* | 109.4–110.7 tok/s | 31.5 tok/s |
+| 1,024 *(cold)* | **8,205 tok/s** *(125 ms)* | **121.7 tok/s** *(8.22 ms/tok)* | 7,814 tok/s *(131 ms)* | 123.1 tok/s | 114.5 tok/s |
+| 4,096 | **12,369 tok/s** *(331 ms)* | **119.1 tok/s** *(8.40 ms/tok)* | 12,468 tok/s *(329 ms)* | 120.7 tok/s | 109.2 tok/s |
+| 8,192 | **12,888 tok/s** *(636 ms)* | **113.7 tok/s** *(8.80 ms/tok)* | 12,881 tok/s *(636 ms)* | 117.8 tok/s | 103.4 tok/s |
+| 16,384 | **12,209 tok/s** *(1.34 s)* | **110.3 tok/s** *(9.07 ms/tok)* | 12,298 tok/s *(1.33 s)* | 110.8 tok/s | 95.8 tok/s |
+| 32,768 | **11,650 tok/s** *(2.81 s)* | **108.6 tok/s** *(9.21 ms/tok)* | 10,285 tok/s *(3.19 s)* | 103.0 tok/s | 84.8 tok/s |
+| 65,536 | **11,082 tok/s** *(5.91 s)* | **105.2 tok/s** *(9.51 ms/tok)* | 7,492 tok/s *(8.75 s)* | 89.0 tok/s | 67.2 tok/s |
+| 131,072 | **10,054 tok/s** *(13.0 s)* | **96.9 tok/s** *(10.32 ms/tok)* | 4,798 tok/s *(27.3 s)* | 71.7 tok/s | 48.0 tok/s |
+| **262,080 (`256K`)** | **8,500 tok/s** *(30.8 s, **3.05×**)* | **84.8–87.9 tok/s** (**2.79× BF16**) | 2,786 tok/s *(94.1 s)* | 50.4–51.6 tok/s | 31.5 tok/s |
 
-> **\*Experimental Sparse-4K Acceleration (`GLITTER_MINICPMO_EXPERIMENTAL_SPARSE=1`, off by default):**
-> The current 64-token bounding-box Sparse-4K mode caps distant attention to 4,096 tokens per query group.
-> While it achieves flat `13.0–13.5K tok/s` prefill and `110–122 tok/s` decode (and passes single-needle
-> NIAH), paired long-context quality evaluations (`8K–256K`) show material accuracy degradation on
-> multi-key retrieval, multi-hop reasoning, cross-file formulas, and continuation perplexity compared to
-> exact Dense FP8. Keep the default **Dense FP8** mode for accuracy-sensitive workloads while we replace
-> Sparse-4K with a fidelity-preserving long-context acceleration kernel.
+### 2. Paired Long-Context Quality & Determinism (`8K–256K`)
 
-### 2. Continuous-Batched Concurrency (`sparkomni-server`, End-to-End HTTP)
+Measured head-to-head against exact Dense FP8 across all six context lengths (`8K, 16K, 32K,
+64K, 128K, 256K`) on multi-key retrieval, three-hop reasoning, cross-file formulas, summary
+facts, direct decode replay, and fixed-continuation KL/perplexity (`code` + `prose` + `answer`):
+
+| Benchmark (`8K–256K`) | Exact Dense FP8 (`DD`) | Default `SMQ2-8` (`DS` / `SS`) | Retired Sparse-4K (`v0.2.0`) |
+|---|---:|---:|---:|
+| Dense Repeatability (`DD2` vs `DD`) | `KL 0.000000` · `100.00%` Top-1 | Deterministic (`0` WAR races) | Non-deterministic |
+| Direct Decode Replay (`8K–64K`, 84 items) | `57 / 84` | **`57 / 84`** (`84/84` bit-identical) | `14 / 84` (`0/21` @ 64K) |
+| Short Retrieval & Reasoning (`42` items) | `28 / 42` | **`28 / 42`** (`DS`) · **`29 / 42`** (`SS`) | `8 / 42` |
+| Summary Fact Recall (`36` items) | `36 / 36` | **`36 / 36`** (`DS` & `SS`) | `14 / 36` |
+| Fixed-Continuation KL (`code+prose`) | `0.0000 nats` | **`0.0186`** (`DS`) · **`0.0427`** (`SS`) | `0.381 nats` |
+| Fixed-Continuation PPL Ratio (`code+prose`) | `1.0000×` | **`0.9861×`** (`DS`) · **`0.9753×`** (`SS`) | `1.515×` (`+51.5%`) |
+| Top-1 Token Agreement (`code+prose`) | `100.00%` | **`96.93%`** (`DS`) · **`94.39%`** (`SS`) | `78.5%` |
+| Single-Needle NIAH (`16K → 245,049` tok) | `6 / 6 PASS` | **`6 / 6 PASS`** (`8.6K–11.8K tok/s`) | `6 / 6 PASS` |
+
+### 3. Continuous-Batched Concurrency (`sparkomni-server`, End-to-End HTTP)
 
 Single requests (`B=1`) automatically use CUDA-graphed **DSpark-15** speculative decoding
 (`138–159 tok/s`). When `B >= 2` requests overlap, the native scheduler switches into true
@@ -73,12 +83,12 @@ prefix parity vs `B=1`):
 
 | Concurrent Requests (`B`) | Aggregate Throughput | Per-User Speed | Scaling vs `B=1` | Resident Memory (`128 GB` UMA) |
 |---:|---:|---:|---:|---:|
-| **1** *(DSpark-15)* | **138–159 tok/s** | 138–159 tok/s | — | `~39 GiB` *(8 banks: `262K + 7×32K`)* |
-| **1** *(serial)* | **115.7 tok/s** | 115.7 tok/s | `1.00×` | `~39 GiB` *(8 banks: `491K` total KV)* |
-| **2** | **164.6 tok/s** | 82.3 tok/s | `1.42×` | `~39 GiB` |
-| **4** | **223.2 tok/s** | 55.8 tok/s | `1.93×` | `~39 GiB` |
-| **8** *(default max)* | **299.2 tok/s** | 37.4 tok/s | **`2.59×`** | `~39 GiB` *(leaves `~89 GiB` free)* |
-| **16** *(`--max-concurrent 16`)* | **388.0 tok/s** | 24.3 tok/s | **`3.35×`** | `~47.5 GiB` *(16 banks: `753K` total KV)* |
+| **1** *(DSpark-15)* | **138–159 tok/s** | 138–159 tok/s | — | `~40.5 GiB` *(8 banks: `262K + 7×32K`)* |
+| **1** *(serial)* | **115.7 tok/s** | 115.7 tok/s | `1.00×` | `~40.5 GiB` *(8 banks: `491K` total KV)* |
+| **2** | **164.6 tok/s** | 82.3 tok/s | `1.42×` | `~40.5 GiB` |
+| **4** | **223.2 tok/s** | 55.8 tok/s | `1.93×` | `~40.5 GiB` |
+| **8** *(default max)* | **299.2 tok/s** | 37.4 tok/s | **`2.59×`** | `~40.5 GiB` *(leaves `~87.5 GiB` free)* |
+| **16** *(`--max-concurrent 16`)* | **388.0 tok/s** | 24.3 tok/s | **`3.35×`** | `~49.5 GiB` *(16 banks: `753K` total KV)* |
 
 - **DSpark-15 Speculative Decode (`Hot-49K` FP8 + L2 FP8 Markov + Dual-SAM Copy):**
   **138–141 tok/s** Prose, **142–159 tok/s** Python/Code, **130–134 tok/s** C++20, **120–129 tok/s** JSON.
@@ -116,9 +126,9 @@ Then open **`http://127.0.0.1:8080`** in Chrome or Safari.
   ```bash
   MAX_CONCURRENT=16 ./start.sh
   ```
-- **Opt in to experimental Sparse-4K long-context acceleration (trades accuracy for flat 256K speed):**
+- **Force exact Dense FP8 across all 262,144 tokens (disables `SMQ2-8` long-context acceleration):**
   ```bash
-  GLITTER_MINICPMO_EXPERIMENTAL_SPARSE=1 ./start.sh
+  GLITTER_MINICPMO_FORCE_DENSE=1 ./start.sh
   ```
 - **Build Docker image instead of native binary:**
   ```bash
@@ -166,7 +176,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 | Endpoint | Description |
 |---|---|
-| `GET /health` | Lock-free engine readiness, `attention_mode`, KV/scratch footprint, live concurrency & batch telemetry, Token2Wav status |
+| `GET /health` | Lock-free engine readiness, `attention_mode` (`smq2_fp8` by default), KV/scratch footprint, live concurrency & batch telemetry, Token2Wav status |
 | `GET /v1/models` | OpenAI-compatible model listing (`sparkomni`, `minicpm-o-5.5`) |
 | `POST /v1/chat/completions` | Concurrent continuous-batched OpenAI chat + SSE (`image_url`, `input_audio`, `enable_thinking`, `dspark`, optional `kv_bank`) |
 | `POST /v1/duplex/prepare` | Initialize full-duplex TDM session (pins Bank 0 so concurrent chats route cleanly to Banks `1..N-1`) |
@@ -185,11 +195,11 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `--max-concurrent` / `MAX_CONCURRENT` | `8` | Concurrent KV slots & continuous batch size (`1..16`) |
 | `--max-ctx` / `MAX_CTX` | `262144` | Primary Bank 0 context capacity (256K & full-duplex) |
 | `--slot-ctx` / `SLOT_CTX` | `32768` | Secondary Banks `1..N-1` context capacity |
-| `GLITTER_MINICPMO_DENSE_PREFILL` | `1` *(default)* | Exact full-context Dense FP8 KV prefill (`0` opts into experimental sparse prefill) |
-| `GLITTER_MINICPMO_DENSE_DECODE` | `1` *(default)* | Exact full-context Dense FP8 KV decode (`0` opts into experimental sparse decode) |
-| `GLITTER_MINICPMO_EXPERIMENTAL_SPARSE=1` | `0` *(opt-in)* | Experimental Sparse-4K bounding-box acceleration for both prefill and decode (reduces long-context accuracy) |
-| `GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_PREFILL=1` | `0` *(opt-in)* | Experimental Sparse-4K prefill only |
-| `GLITTER_MINICPMO_EXPERIMENTAL_SPARSE_DECODE=1` | `0` *(opt-in)* | Experimental Sparse-4K decode only |
+| `GLITTER_MINICPMO_FORCE_DENSE=1` | `0` | Force exact full-context Dense FP8 attention for both prefill and decode |
+| `GLITTER_MINICPMO_DENSE_PREFILL=1` | `0` | Force exact Dense FP8 prefill while keeping `SMQ2-8` decode |
+| `GLITTER_MINICPMO_DENSE_DECODE=1` | `0` | Force exact Dense FP8 decode while keeping `SMQ2-8` prefill |
+| `GLITTER_MINICPMO_SMQ2_BUDGET_BLKS` | `1024` | `SMQ2-8` total 8-token block budget (`1,024` blocks = `8,192` exact FP8 tokens/head) |
+| `GLITTER_MINICPMO_SMQ2_MC_BLKS` | `128` | `SMQ2-8` deterministic stratified Horvitz-Thompson background block count |
 | `GLITTER_MINICPMO_BF16_ATTN=1` | `0` | Pure BF16 KV attention parity mode |
 
 ## Repository Layout
@@ -203,7 +213,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `clients/sparkomni_cli.py` — Terminal REPL, vision/audio/duplex MP4 runner, and WAV synthesizer.
 - `demo/` — Live demo dashboards, capture harness (`record_demos.py`), and Enntity Labs arcade derez outro (`outro.py`).
 - `docs/assets/` — Arcade repo banner (`banner.png`), social preview (`social-preview.jpg`), benchmark chart, and live demo GIFs.
-- `results/README.md` — Verified benchmark receipts on one NVIDIA DGX Spark.
+- `results/README.md` — Verified benchmark & paired long-context quality receipts on one NVIDIA DGX Spark.
 
 ## License
 

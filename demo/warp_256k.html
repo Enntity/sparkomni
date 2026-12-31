@@ -141,8 +141,8 @@
 <div class="bg"></div>
 <header>
   <div class="hl">
-    <span class="badge">FLAT 262,144 CONTEXT</span>
-    <span class="ht"><b>13,544 tok/s</b> Prefill · <b>110–122 tok/s</b> Decode · Zero Context Cliff</span>
+    <span class="badge">SMQ2-8 262,144 CONTEXT</span>
+    <span class="ht"><b>12,888 → 8,500 tok/s</b> Prefill · <b>88–122 tok/s</b> Decode · Lossless Recall</span>
   </div>
   <div class="hr"><i></i><span>6 / 6 NIAH PASS (16K–245K) · ONE DGX SPARK</span></div>
 </header>
@@ -176,25 +176,25 @@
   <!-- RIGHT: FULL 262K CURVE -->
   <section class="panel">
     <div class="p-head">
-      <h2>Verified 4K → 262,144 Curve</h2>
-      <span>3.51× FASTER @ 262K</span>
+      <h2>Verified 1K → 262,144 SMQ2-8 Curve</h2>
+      <span>3.05× PREFILL · 2.79× BF16</span>
     </div>
     <div class="chart-block">
-      <div class="cb-hdr"><h3>Prefill Throughput (FP8 Bounding-Box FA2)</h3><span>13,019 tok/s @ 262K</span></div>
-      <div class="brow"><span class="c">4K</span><div class="btrack"><div class="bfill pf" data-w="90"></div></div><span class="v">12,255 tok/s</span></div>
-      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill pf" data-w="100"></div></div><span class="v">13,544 tok/s</span></div>
-      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill pf" data-w="99"></div></div><span class="v">13,418 tok/s</span></div>
-      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill pf" data-w="98"></div></div><span class="v">13,255 tok/s</span></div>
-      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill pf" data-w="96"></div></div><span class="v">13,019 tok/s</span></div>
+      <div class="cb-hdr"><h3>Prefill Throughput (SMQ2-8 FP8 FA2 vs Dense)</h3><span>8,500 vs 2,786 tok/s @ 262K</span></div>
+      <div class="brow"><span class="c">8K</span><div class="btrack"><div class="bfill pf" data-w="100"></div><div class="bfill base" data-w="100"></div></div><span class="v">12,888 tok/s</span></div>
+      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill pf" data-w="95"></div><div class="bfill base" data-w="95"></div></div><span class="v">12,209 tok/s</span></div>
+      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill pf" data-w="86"></div><div class="bfill base" data-w="58"></div></div><span class="v">11,082 tok/s</span></div>
+      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill pf" data-w="78"></div><div class="bfill base" data-w="37"></div></div><span class="v">10,054 tok/s</span></div>
+      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill pf" data-w="66"></div><div class="bfill base" data-w="22"></div></div><span class="v">8,500 tok/s</span></div>
     </div>
 
     <div class="chart-block">
-      <div class="cb-hdr"><h3>Serial K=1 Decode (Sparse FP8 vs BF16 Cliff)</h3><span>110.7 vs 31.5 tok/s</span></div>
-      <div class="brow"><span class="c">1K</span><div class="btrack"><div class="bfill dec" data-w="100"></div><div class="bfill base" data-w="93"></div></div><span class="v">122.4 tok/s</span></div>
-      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill dec" data-w="95"></div><div class="bfill base" data-w="78"></div></div><span class="v">116.0 tok/s</span></div>
-      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill dec" data-w="93"></div><div class="bfill base" data-w="55"></div></div><span class="v">113.9 tok/s</span></div>
-      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill dec" data-w="92"></div><div class="bfill base" data-w="39"></div></div><span class="v">112.6 tok/s</span></div>
-      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill dec" data-w="90"></div><div class="bfill base" data-w="26"></div></div><span class="v">110.7 tok/s</span></div>
+      <div class="cb-hdr"><h3>Serial K=1 Decode (SMQ2-8 vs BF16 Cliff)</h3><span>87.9 vs 31.5 tok/s</span></div>
+      <div class="brow"><span class="c">1K</span><div class="btrack"><div class="bfill dec" data-w="100"></div><div class="bfill base" data-w="94"></div></div><span class="v">121.7 tok/s</span></div>
+      <div class="brow"><span class="c">16K</span><div class="btrack"><div class="bfill dec" data-w="91"></div><div class="bfill base" data-w="79"></div></div><span class="v">110.3 tok/s</span></div>
+      <div class="brow"><span class="c">64K</span><div class="btrack"><div class="bfill dec" data-w="86"></div><div class="bfill base" data-w="55"></div></div><span class="v">105.2 tok/s</span></div>
+      <div class="brow"><span class="c">131K</span><div class="btrack"><div class="bfill dec" data-w="80"></div><div class="bfill base" data-w="39"></div></div><span class="v">96.9 tok/s</span></div>
+      <div class="brow"><span class="c">262K</span><div class="btrack"><div class="bfill dec" data-w="72"></div><div class="bfill base" data-w="26"></div></div><span class="v">87.9 tok/s</span></div>
     </div>
 
     <div class="niah-strip">
@@ -241,12 +241,12 @@ window.__warp = {
     const iv = setInterval(() => {
       const elapsed = (performance.now() - t0) / 1000;
       $("liveTimer").textContent = `${elapsed.toFixed(2)} s`;
-      const est = Math.min(65536, Math.round(elapsed * 13350));
+      const est = Math.min(65536, Math.round(elapsed * 11000));
       $("kvToks").textContent = `${est.toLocaleString()} / 66,800 tokens`;
       $("kvFill").style.width = `${Math.min(98, (est / 66800) * 100).toFixed(1)}%`;
       tick++;
       $("scanText").textContent =
-        `[CHUNK ${(tick % 4) + 1} · SM121 FP8 FA2 · 13,400 tok/s]\n` +
+        `[CHUNK ${(tick % 4) + 1} · SM121 SMQ2-8 FP8 FA2 · 11,082 tok/s]\n` +
         FILLERS[tick % 5] + FILLERS[(tick + 1) % 5] + FILLERS[(tick + 2) % 5];
       if (elapsed > 1.4 && elapsed < 3.2) $("needleFlash").classList.add("on");
       else $("needleFlash").classList.remove("on");

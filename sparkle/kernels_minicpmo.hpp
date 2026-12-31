@@ -242,22 +242,24 @@ void launch_gdn_convert_h_f32_to_bf16(const float* h_f32, void* h_bf16, std::uin
 
 // ── Full Attention (`kernels_attn.cu`) ───────────────────────────────────────
 
-/// Persistent per-bank FP8 KV shadow + 64-token bounding-box K summaries for O(L) long-context prefill & decode.
+/// Persistent per-bank FP8 KV shadow + Stratified Multipole Q2 (`SMQ2-8`) index:
+///   - `k_q2` / `k_q2_sc`: per-token 2-bit key index (32-dim groups, FP8 E4M3 scales) for decode
+///   - `k_mid_fp8` / `k_mid_scale`: 4-token FP8 key summaries (`K_mean4`) for Tensor-Core prefill
 struct AttnFp8BankLayerView {
   std::uint8_t* k_fp8{nullptr};       // [nkv, max_ctx_pad64, 256]
   std::uint32_t* v_fp8{nullptr};      // [nkv, max_ctx_pad64 / 4, 256]
   float* k_scale{nullptr};            // [nkv, max_ctx_pad64]
   float* v_scale{nullptr};            // [nkv, max_ctx_pad64]
-  std::uint8_t* k_mid_fp8{nullptr};   // [nkv, max_ctx_pad64 / 64, 256]
-  std::uint8_t* k_rad_fp8{nullptr};   // [nkv, max_ctx_pad64 / 64, 256]
-  float* k_mid_scale{nullptr};        // [nkv, max_ctx_pad64 / 64]
-  float* k_rad_scale{nullptr};        // [nkv, max_ctx_pad64 / 64]
+  std::uint32_t* k_q2{nullptr};       // [nkv, max_ctx_pad64 / 32, 8, 32] warp-coalesced 2-bit Q2_g32
+  std::uint8_t* k_q2_sc{nullptr};     // [nkv, max_ctx_pad64 / 32, 8, 32] FP8 E4M3 group scales
+  std::uint8_t* k_mid_fp8{nullptr};   // [nkv, max_ctx_pad64 / 4, 256] FP8 K_mean4 summaries
+  float* k_mid_scale{nullptr};        // [nkv, max_ctx_pad64 / 4] K_mean4 per-block scale
   std::uint32_t fp8_stride_blks{0};   // max_ctx_pad64 / 4
-  std::uint32_t blk64_stride{0};      // max_ctx_pad64 / 64
+  std::uint32_t blk64_stride{0};      // max_ctx_pad64 / 4 (= fp8_stride_blks)
 };
 
 /// Fused QKV split + offset-1 Q/K RMSNorm + 3D canvas interleaved mRoPE (rot=64) + KV cache write
-/// (+ optional inline persistent FP8 KV shadow & tail 64-tok bounding-box update for decode/verify!).
+/// (+ optional inline persistent FP8 KV shadow & Q2_g32 / K_mean4 index update for decode/verify).
 /// When `pos_t == nullptr`, uses 1D linear positions `start_pos + tok` (or `*d_step_pos + tok`).
 void launch_attn_qkv_norm_mrope_cache(
     const void* qkv_bf16, const void* q_norm_w, const void* k_norm_w, const std::uint32_t* pos_t,
@@ -267,22 +269,22 @@ void launch_attn_qkv_norm_mrope_cache(
     std::uint32_t head_dim, std::uint32_t rotary_dim, float theta, float eps, void* stream,
     const AttnFp8BankLayerView* fp8_opt = nullptr);
 
-/// Sync any unquantized BF16 KV tail `[valid_len .. seq_len)` + 64-tok bounds into persistent FP8 bank.
+/// Sync any unquantized BF16 KV tail `[valid_len .. seq_len)` + Q2_g32 / K_mean4 into persistent FP8 bank.
 void launch_attn_sync_fp8_kv(const void* k_cache_bf16, const void* v_cache_bf16,
                              const AttnFp8BankLayerView& fp8_view, std::uint32_t valid_len,
                              std::uint32_t seq_len, std::uint32_t nkv, void* stream);
 
 /// SM121 FP8 Tensor-Core FlashAttention-2 (`16Q/2KV/HD=256`, 16-tok tiled + fused
 /// `O * sigmoid(gate) -> NVFP4 + 128x4 swz` epilogue + incremental persistent FP8 KV shadow
-/// + exact K_min/K_max bounding-box Top-K block-sparse selection for long context!).
+/// + Stratified Multipole Q2 FlashAttention-2 SMQ2-8 exact peaks + stratified MC background).
 void launch_attn_prefill_fp8_tc(
     const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16, const void* gate_bf16,
     void* o_bf16_opt, std::uint8_t* o_fp4_opt, std::uint8_t* o_sf_swz_opt, float inv_g_a,
     const AttnFp8BankLayerView& fp8_view, std::uint32_t fp8_valid_len,
     std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
-    std::uint32_t blk_list_stride, void* o_raw_tmp_bf16, std::uint32_t num_tokens,
-    std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv, std::uint32_t head_dim,
-    bool force_dense, void* stream);
+    float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, void* o_raw_tmp_bf16,
+    std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
+    std::uint32_t head_dim, bool force_dense, void* stream);
 
 /// Exact BF16 FlashAttention-2 prefill (`16Q/2KV/HD=256`) for parity verification / short sequences.
 void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,
@@ -293,13 +295,14 @@ void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,
                                  std::uint32_t head_dim, void* stream);
 
 /// SM121 FP8 Tensor-Core GQA=8 Split-K decode/verify (`K=1..16`, CUDA-graph safe!):
-///   - `seq_len <= 4096` or `force_dense`: exact full-context FP8 KV (2x less DRAM traffic than BF16)
-///   - `seq_len > 4096` & `!force_dense`: bounding-box Top-K block-sparse FP8 (64 blocks = 4,096 tok ->
-///     flat 120+ tok/s decode across 262,144 tokens with 100% NIAH accuracy!)
+///   - `seq_len <= budget` or `force_dense`: exact full-context FP8 KV
+///   - `seq_len > budget` & `!force_dense`: Hierarchical Multipole Attention HMA-16
+///     (exact per-token FP8 on top-K 16-tok peak/sink/local blocks + far-field K_mean16/V_mean16!)
 void launch_attn_decode_gqa8_fp8_splitk(
     const void* q_bf16, const AttnFp8BankLayerView& fp8_view, const void* gate_bf16, void* o_bf16,
-    float* split_o_f32, float* split_ml_f32, float* blk_scores_f32, std::uint16_t* blk_lists_scratch,
-    std::uint16_t* blk_counts_scratch, std::uint32_t blk_list_stride, std::uint32_t num_rows,
+    float* split_o_f32, float* split_ml_f32, std::uint16_t* blk_scores_h16, int* head_max_i32,
+    std::uint16_t* blk_lists_scratch, std::uint16_t* blk_counts_scratch,
+    float* blk_mc_weight_scratch, std::uint32_t blk_list_stride, std::uint32_t num_rows,
     const std::uint32_t* d_step_pos, std::uint32_t nq, std::uint32_t nkv, std::uint32_t head_dim,
     std::uint32_t max_splits, bool force_dense, void* stream);
 
