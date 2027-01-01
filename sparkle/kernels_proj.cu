@@ -149,7 +149,7 @@ bool pick_best_lt_algo(LtCtx& ctx, LtAlgoKey key, cublasLtMatmulDesc_t desc,
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   // Deterministically use cuBLASLt heuristic #0 for small-M (`M <= 256`) prompts so short-prompt
   // prefill never flips algorithms across processes; keep timed autotuning for `M >= 512` prefill.
-  const bool can_time = (ret > 1) && (key.mb >= 512u) &&
+  const bool can_time = (ret > 1) && (key.mb >= (key.kind >= 4u ? 2048u : 512u)) &&
                         (cudaStreamIsCapturing(s, &cap) == cudaSuccess) &&
                         (cap == cudaStreamCaptureStatusNone);
   cudaEvent_t e0 = nullptr, e1 = nullptr;
@@ -184,7 +184,7 @@ bool pick_best_lt_algo(LtCtx& ctx, LtAlgoKey key, cublasLtMatmulDesc_t desc,
     if (cudaEventSynchronize(e1) == cudaSuccess) {
       float ms = 0.0f;
       if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess &&
-          (!std::isfinite(best_ms) || ms < best_ms * 0.94f)) {
+          (!std::isfinite(best_ms) || ms < best_ms * (key.kind >= 4u ? 0.99f : 0.94f))) {
         best_ms = ms;
         best = cand;
       }
@@ -394,6 +394,7 @@ __global__ void embed_gather_mm_kernel(const std::uint32_t* __restrict__ tok_ids
 
 // ── Qwen3.5 Offset-1 RMSNorm + Fused Residual + Optional NVFP4 Swz Quant ─────
 // Specialized for H == 2048 (256 threads x 8 BF16s = 1 uint4 per lane -> 1 warp-shuffle block!).
+
 template <bool ADD_RESID, bool QUANT_FP4>
 __global__ void __launch_bounds__(256) rms_norm_offset_h2048_kernel(
     __nv_bfloat16* __restrict__ hidden, const __nv_bfloat16* __restrict__ src,
@@ -401,7 +402,9 @@ __global__ void __launch_bounds__(256) rms_norm_offset_h2048_kernel(
     std::uint8_t* __restrict__ q_out, std::uint8_t* __restrict__ sf_swz_out,
     std::uint8_t* __restrict__ sf_lin_opt, const __nv_bfloat16* __restrict__ sh_gate_w_opt,
     float* __restrict__ sh_gate_scale_out, std::uint8_t* __restrict__ normed_fp8_opt,
-    float* __restrict__ normed_fp8_sc_opt, std::uint32_t rows, float eps, float inv_g_a) {
+    float* __restrict__ normed_fp8_sc_opt, std::uint32_t rows, float eps, float inv_g_a,
+    std::uint8_t* __restrict__ mx8_q_opt = nullptr,
+    std::uint8_t* __restrict__ mx8_sc_swz_opt = nullptr) {
   atlas_pdl_enter();
   const std::uint32_t r = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
@@ -415,6 +418,12 @@ __global__ void __launch_bounds__(256) rms_norm_offset_h2048_kernel(
         const std::uint32_t kb = tid >> 1;
         if ((lane & 7u) == 0u && kb < 128u) {
           *reinterpret_cast<std::uint32_t*>(sf_swz_out + sf_swz_off(r, kb, 128u)) = 0u;
+        }
+      }
+      if (mx8_sc_swz_opt != nullptr) {
+        const std::uint32_t kb = tid >> 2;
+        if ((lane & 15u) == 0u && kb < 64u) {
+          *reinterpret_cast<std::uint32_t*>(mx8_sc_swz_opt + sf_swz_off(r, kb, 64u)) = 0u;
         }
       }
       return;
@@ -578,6 +587,29 @@ __global__ void __launch_bounds__(256) rms_norm_offset_h2048_kernel(
   }
 
   if constexpr (QUANT_FP4) {
+    if (mx8_q_opt != nullptr && mx8_sc_swz_opt != nullptr) {
+      float m8 = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+      m8 = fmaxf(m8, __shfl_xor_sync(0xFFFFFFFFu, m8, 2));
+      unsigned int eb = 127u;
+      float inv_s = 0.0f;
+      if (m8 > 0.0f) {
+        const unsigned int u = __float_as_uint(m8 * (1.0f / 448.0f));
+        eb = ((u + 0x007FFFFFu) >> 23) & 0xFFu;
+        if (eb < 1u) eb = 1u;
+        if (eb > 253u) eb = 253u;
+        inv_s = __uint_as_float((254u - eb) << 23);
+      }
+      const unsigned int p0 = proj_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+      const unsigned int p1 = proj_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+      reinterpret_cast<uint2*>(mx8_q_opt + static_cast<std::size_t>(r) * 2048u)[tid] = make_uint2(p0, p1);
+      const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb, 4);
+      const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb, 8);
+      const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb, 12);
+      if ((lane & 15u) == 0u) {
+        const std::uint32_t sw = eb | (e1 << 8) | (e2 << 16) | (e3 << 24);
+        *reinterpret_cast<std::uint32_t*>(mx8_sc_swz_opt + sf_swz_off(r, tid >> 2, 64u)) = sw;
+      }
+    }
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     const float inv_g6 = inv_g_a * (1.0f / 6.0f);
     const float g_a = __frcp_rn(inv_g_a);
@@ -1554,7 +1586,8 @@ void launch_rms_norm_offset(const void* x_bf16, const void* w_bf16, void* out_bf
                static_cast<std::uint8_t*>(nullptr), static_cast<std::uint8_t*>(nullptr),
                static_cast<std::uint8_t*>(nullptr), static_cast<const __nv_bfloat16*>(nullptr),
                static_cast<float*>(nullptr), static_cast<std::uint8_t*>(nullptr),
-               static_cast<float*>(nullptr), rows, eps, 1.0f);
+               static_cast<float*>(nullptr), rows, eps, 1.0f,
+               static_cast<std::uint8_t*>(nullptr), static_cast<std::uint8_t*>(nullptr));
   } else {
     pdl_launch(rms_norm_offset_generic_kernel, dim3(rows), dim3(256), 0, s,
                static_cast<const __nv_bfloat16*>(x_bf16),
@@ -1576,7 +1609,8 @@ void launch_residual_add_rms_norm_offset(void* hidden_bf16, const void* src_bf16
              static_cast<__nv_bfloat16*>(normed_out_bf16), static_cast<std::uint8_t*>(nullptr),
              static_cast<std::uint8_t*>(nullptr), static_cast<std::uint8_t*>(nullptr),
              static_cast<const __nv_bfloat16*>(nullptr), static_cast<float*>(nullptr),
-             static_cast<std::uint8_t*>(nullptr), static_cast<float*>(nullptr), rows, eps, 1.0f);
+             static_cast<std::uint8_t*>(nullptr), static_cast<float*>(nullptr), rows, eps, 1.0f,
+             static_cast<std::uint8_t*>(nullptr), static_cast<std::uint8_t*>(nullptr));
 }
 
 void launch_residual_add_rms_norm_offset_quant_fp4(
@@ -1584,11 +1618,12 @@ void launch_residual_add_rms_norm_offset_quant_fp4(
     std::uint8_t* q_out, std::uint8_t* sf_swz_out, std::uint32_t rows, std::uint32_t dim,
     float eps, float inv_g_a, void* stream, std::uint8_t* sf_linear_opt,
     const void* shared_gate_w_opt, float* shared_gate_scale_out,
-    std::uint8_t* normed_fp8_opt, float* normed_fp8_sc_opt) {
+    std::uint8_t* normed_fp8_opt, float* normed_fp8_sc_opt,
+    std::uint8_t* mx8_q_opt, std::uint8_t* mx8_sc_swz_opt) {
   if (rows == 0u) return;
   (void)dim;
   const std::uint32_t m_pad = (rows + 127u) & ~127u;
-  const std::uint32_t grid_m = (sf_swz_out != nullptr) ? m_pad : rows;
+  const std::uint32_t grid_m = (sf_swz_out != nullptr || mx8_sc_swz_opt != nullptr) ? m_pad : rows;
   auto s = static_cast<cudaStream_t>(stream);
   if (src_bf16 != nullptr) {
     pdl_launch(rms_norm_offset_h2048_kernel<true, true>, dim3(grid_m), dim3(256), 0, s,
@@ -1597,7 +1632,7 @@ void launch_residual_add_rms_norm_offset_quant_fp4(
                static_cast<const __nv_bfloat16*>(w_bf16),
                static_cast<__nv_bfloat16*>(normed_bf16_opt), q_out, sf_swz_out, sf_linear_opt,
                static_cast<const __nv_bfloat16*>(shared_gate_w_opt), shared_gate_scale_out,
-               normed_fp8_opt, normed_fp8_sc_opt, rows, eps, inv_g_a);
+               normed_fp8_opt, normed_fp8_sc_opt, rows, eps, inv_g_a, mx8_q_opt, mx8_sc_swz_opt);
   } else {
     pdl_launch(rms_norm_offset_h2048_kernel<false, true>, dim3(grid_m), dim3(256), 0, s,
                static_cast<__nv_bfloat16*>(hidden_bf16),
@@ -1605,7 +1640,7 @@ void launch_residual_add_rms_norm_offset_quant_fp4(
                static_cast<const __nv_bfloat16*>(w_bf16),
                static_cast<__nv_bfloat16*>(normed_bf16_opt), q_out, sf_swz_out, sf_linear_opt,
                static_cast<const __nv_bfloat16*>(shared_gate_w_opt), shared_gate_scale_out,
-               normed_fp8_opt, normed_fp8_sc_opt, rows, eps, inv_g_a);
+               normed_fp8_opt, normed_fp8_sc_opt, rows, eps, inv_g_a, mx8_q_opt, mx8_sc_swz_opt);
   }
 }
 
@@ -1716,6 +1751,84 @@ void launch_silu_mul_packed_quant_fp4(const void* gate_up_bf16, std::uint8_t* q_
   pdl_launch(silu_mul_packed_quant_fp4_tiled_kernel, grid, dim3(64), 0,
              static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16*>(gate_up_bf16),
              q_out, sf_swz_out, rows, I, scale_g, scale_u, inv_g_a);
+}
+
+
+bool launch_cublaslt_mxfp8_gemm(const std::uint8_t* act_q, const std::uint8_t* act_sc_swz,
+                                const std::uint8_t* w_q, const std::uint8_t* w_sc_swz,
+                                void* out_bf16, std::uint32_t M, std::uint32_t N, std::uint32_t K,
+                                void* stream, float beta_in, void* tune_out_opt) {
+  auto& ctx = lt_ctx();
+  if (!ctx.ensure_init() || M == 0u || N == 0u || K == 0u || (N % 16u) != 0u || (K % 32u) != 0u) {
+    return false;
+  }
+  const std::uint32_t M_lt = (M + 15u) & ~15u;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint8_t kind = (beta_in != 0.0f) ? 5u : 4u;
+  const LtPlanKey pkey{kind, M_lt, N, K};
+  const float alpha = 1.0f;
+  const float beta = beta_in;
+
+  {
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    for (auto& pl : ctx.plans) {
+      if (pl.key == pkey) {
+        (void)cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                             &w_sc_swz, sizeof(w_sc_swz));
+        (void)cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                             &act_sc_swz, sizeof(act_sc_swz));
+        return cublasLtMatmul(ctx.handle, pl.desc, &alpha, w_q, pl.la, act_q, pl.lb, &beta,
+                              out_bf16, pl.ld, out_bf16, pl.ld, &pl.algo, ctx.ws, kCublasLtWsBytes,
+                              s) == CUBLAS_STATUS_SUCCESS;
+      }
+    }
+  }
+
+  LtPlan pl{};
+  pl.key = pkey;
+  const cublasOperation_t ta = CUBLAS_OP_T;
+  const cublasOperation_t tb = CUBLAS_OP_N;
+  const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+  auto destroy_pl = [&]() {
+    if (pl.ld) cublasLtMatrixLayoutDestroy(pl.ld);
+    if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+    if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+    if (pl.desc) cublasLtMatmulDescDestroy(pl.desc);
+  };
+  if (cublasLtMatmulDescCreate(&pl.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sc_swz, sizeof(w_sc_swz)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &act_sc_swz, sizeof(act_sc_swz)) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_8F_E4M3, K, N, K) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_8F_E4M3, K, M_lt, K) != CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&pl.ld, CUDA_R_16BF, N, M_lt, N) != CUBLAS_STATUS_SUCCESS) {
+    destroy_pl();
+    return false;
+  }
+  const std::uint32_t mb = next_pow2_clamped(M_lt, 64u, 16384u);
+  void* tune_dst = (beta != 0.0f && tune_out_opt != nullptr) ? tune_out_opt : out_bf16;
+  const bool force_splitk1 = false;
+  if (!pick_best_lt_algo(ctx, LtAlgoKey{kind, mb, N, K}, pl.desc, pl.la, pl.lb, pl.ld, w_q,
+                         act_q, tune_dst, alpha, force_splitk1, s, pl.algo, beta)) {
+    destroy_pl();
+    return false;
+  }
+  const bool ok = cublasLtMatmul(ctx.handle, pl.desc, &alpha, w_q, pl.la, act_q, pl.lb, &beta,
+                                 out_bf16, pl.ld, out_bf16, pl.ld, &pl.algo, ctx.ws,
+                                 kCublasLtWsBytes, s) == CUBLAS_STATUS_SUCCESS;
+  {
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    bool dup = false;
+    for (const auto& existing : ctx.plans) {
+      if (existing.key == pkey) { dup = true; break; }
+    }
+    if (!dup) ctx.plans.push_back(pl);
+    else destroy_pl();
+  }
+  return ok;
 }
 
 bool launch_cublaslt_nvfp4_gemm(const std::uint8_t* act_fp4, const std::uint8_t* act_sf_swz,
@@ -2717,6 +2830,270 @@ void prepare_cublaslt_bf16_f32_shapes(const std::pair<std::uint32_t, std::uint32
   if (d_c) cudaFree(d_c);
   if (d_w) cudaFree(d_w);
   if (d_a) cudaFree(d_a);
+}
+
+
+namespace {
+
+__device__ __forceinline__ unsigned char proj_mx8_ue8m0(float amax, float& inv_s) {
+  if (!(amax > 0.0f)) { inv_s = 0.0f; return 127u; }
+  const unsigned int u = __float_as_uint(amax * (1.0f / 448.0f));
+  unsigned int e = ((u + 0x007FFFFFu) >> 23) & 0xFFu;
+  if (e < 1u) e = 1u;
+  if (e > 253u) e = 253u;
+  inv_s = __uint_as_float((254u - e) << 23);
+  return static_cast<unsigned char>(e);
+}
+
+__global__ void quant_bf16_to_mxfp8_kernel(const __nv_bfloat16* __restrict__ x,
+                                           std::uint8_t* __restrict__ q_out,
+                                           std::uint8_t* __restrict__ sc_swz_out,
+                                           std::uint32_t rows, std::uint32_t K) {
+  const std::uint32_t r = blockIdx.y;
+  const std::uint32_t k_blks = K >> 5;
+  const std::uint32_t kb = blockIdx.x * blockDim.x + threadIdx.x;
+  if (kb >= k_blks) return;
+  if (r >= rows) {
+    sc_swz_out[sf_swz_off(r, kb, k_blks)] = 0u;
+    return;
+  }
+  const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(r) * K + kb * 32u);
+  float v[32];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 w = src[i];
+    const unsigned int a[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a[j]));
+      v[i * 8 + j * 2 + 0] = f2.x;
+      v[i * 8 + j * 2 + 1] = f2.y;
+      amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+    }
+  }
+  float inv_s;
+  sc_swz_out[sf_swz_off(r, kb, k_blks)] = proj_mx8_ue8m0(amax, inv_s);
+  uint4 o0, o1;
+#pragma unroll
+  for (int g = 0; g < 8; ++g) {
+    unsigned short h0, h1;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h0) : "f"(v[g*4+1]*inv_s), "f"(v[g*4+0]*inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h1) : "f"(v[g*4+3]*inv_s), "f"(v[g*4+2]*inv_s));
+    const unsigned int p = static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16);
+    if (g < 4) reinterpret_cast<unsigned int*>(&o0)[g] = p;
+    else reinterpret_cast<unsigned int*>(&o1)[g - 4] = p;
+  }
+  uint4* q4 = reinterpret_cast<uint4*>(q_out + static_cast<std::size_t>(r) * K + kb * 32u);
+  q4[0] = o0;
+  q4[1] = o1;
+}
+
+__global__ void __launch_bounds__(256) rms_norm_offset_quant_mxfp8_2048_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ normed_opt, std::uint8_t* __restrict__ mx8_q,
+    std::uint8_t* __restrict__ mx8_sc_swz, std::uint32_t rows, float eps) {
+  atlas_pdl_enter();
+  const std::uint32_t r = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp = tid >> 5, lane = tid & 31u;
+  if (r >= rows) {
+    if ((lane & 15u) == 0u) {
+      *reinterpret_cast<std::uint32_t*>(mx8_sc_swz + sf_swz_off(r, tid >> 2, 64u)) = 0u;
+    }
+    return;
+  }
+  const std::size_t off8 = static_cast<std::size_t>(r) * 256u + tid;
+  const uint4 xv = reinterpret_cast<const uint4*>(x)[off8];
+  const auto* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  float xf[8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f2 = __bfloat1622float2(xb[i]);
+    xf[2 * i] = f2.x;
+    xf[2 * i + 1] = f2.y;
+    sq += f2.x * f2.x + f2.y * f2.y;
+  }
+  __shared__ float s_wsum[8];
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+  if (lane == 0u) s_wsum[warp] = sq;
+  __syncthreads();
+  if (tid < 8u) {
+    float tot = s_wsum[tid];
+    tot += __shfl_xor_sync(0xFFu, tot, 4);
+    tot += __shfl_xor_sync(0xFFu, tot, 2);
+    tot += __shfl_xor_sync(0xFFu, tot, 1);
+    if (tid == 0u) s_wsum[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = s_wsum[0];
+  const uint4 wv = reinterpret_cast<const uint4*>(w)[tid];
+  const auto* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+  uint4 out_v;
+  auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_v);
+  float y[8];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 wf = __bfloat1622float2(wb[i]);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(xf[2 * i] * inv_rms * (1.0f + wf.x),
+                                                    xf[2 * i + 1] * inv_rms * (1.0f + wf.y));
+    ob[i] = b2;
+    const float2 f2 = __bfloat1622float2(b2);
+    y[2 * i] = f2.x;
+    y[2 * i + 1] = f2.y;
+    amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+  }
+  if (normed_opt != nullptr) reinterpret_cast<uint4*>(normed_opt)[off8] = out_v;
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  float inv_s;
+  const unsigned int eb = proj_mx8_ue8m0(amax, inv_s);
+  const unsigned int p0 = proj_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+  const unsigned int p1 = proj_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+  reinterpret_cast<uint2*>(mx8_q)[off8] = make_uint2(p0, p1);
+  const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb, 4);
+  const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb, 8);
+  const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb, 12);
+  if ((lane & 15u) == 0u) {
+    const std::uint32_t sw = eb | (e1 << 8) | (e2 << 16) | (e3 << 24);
+    *reinterpret_cast<std::uint32_t*>(mx8_sc_swz + sf_swz_off(r, tid >> 2, 64u)) = sw;
+  }
+}
+
+
+__global__ void __launch_bounds__(64) silu_mul_packed_quant_mxfp8_lin_512_kernel(
+    const __nv_bfloat16* __restrict__ gu_bf16, std::uint8_t* __restrict__ q_out,
+    std::uint8_t* __restrict__ sc_lin_out, std::uint32_t rows) {
+  atlas_pdl_enter();
+  const std::uint32_t r = blockIdx.x;
+  if (r >= rows) return;
+  const std::uint32_t tid = threadIdx.x;
+  const std::size_t row_off = static_cast<std::size_t>(r) * 1024u + tid * 8u;
+  const uint4 gv = *reinterpret_cast<const uint4*>(gu_bf16 + row_off);
+  const uint4 uv = *reinterpret_cast<const uint4*>(gu_bf16 + row_off + 512u);
+  const auto* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
+  const auto* ub = reinterpret_cast<const __nv_bfloat162*>(&uv);
+  float y[8];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 g2 = __bfloat1622float2(gb[i]);
+    const float2 u2 = __bfloat1622float2(ub[i]);
+    const float y0 = (g2.x / (1.0f + __expf(-g2.x))) * u2.x;
+    const float y1 = (g2.y / (1.0f + __expf(-g2.y))) * u2.y;
+    y[2 * i + 0] = y0;
+    y[2 * i + 1] = y1;
+    amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  float inv_s;
+  const unsigned int eb = proj_mx8_ue8m0(amax, inv_s);
+  const unsigned int p0 = proj_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+  const unsigned int p1 = proj_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+  reinterpret_cast<uint2*>(q_out + static_cast<std::size_t>(r) * 512u)[tid] = make_uint2(p0, p1);
+  if ((tid & 3u) == 0u) {
+    sc_lin_out[static_cast<std::size_t>(r) * 16u + (tid >> 2)] = static_cast<std::uint8_t>(eb);
+  }
+}
+
+__global__ void __launch_bounds__(64) silu_mul_packed_quant_mxfp8_swz_512_kernel(
+    const __nv_bfloat16* __restrict__ gu_bf16, std::uint8_t* __restrict__ q_out,
+    std::uint8_t* __restrict__ sc_swz_out, std::uint32_t rows) {
+  atlas_pdl_enter();
+  const std::uint32_t r = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  if (r >= rows) {
+    if ((lane & 15u) == 0u) {
+      *reinterpret_cast<std::uint32_t*>(sc_swz_out + sf_swz_off(r, tid >> 2, 16u)) = 0u;
+    }
+    return;
+  }
+  const std::size_t row_off = static_cast<std::size_t>(r) * 1024u + tid * 8u;
+  const uint4 gv = *reinterpret_cast<const uint4*>(gu_bf16 + row_off);
+  const uint4 uv = *reinterpret_cast<const uint4*>(gu_bf16 + row_off + 512u);
+  const auto* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
+  const auto* ub = reinterpret_cast<const __nv_bfloat162*>(&uv);
+  float y[8];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 g2 = __bfloat1622float2(gb[i]);
+    const float2 u2 = __bfloat1622float2(ub[i]);
+    const float y0 = (g2.x / (1.0f + __expf(-g2.x))) * u2.x;
+    const float y1 = (g2.y / (1.0f + __expf(-g2.y))) * u2.y;
+    y[2 * i + 0] = y0;
+    y[2 * i + 1] = y1;
+    amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  float inv_s;
+  const unsigned int eb = proj_mx8_ue8m0(amax, inv_s);
+  const unsigned int p0 = proj_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+  const unsigned int p1 = proj_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+  reinterpret_cast<uint2*>(q_out + static_cast<std::size_t>(r) * 512u)[tid] = make_uint2(p0, p1);
+  const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb, 4);
+  const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb, 8);
+  const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb, 12);
+  if ((lane & 15u) == 0u) {
+    const std::uint32_t sw = eb | (e1 << 8) | (e2 << 16) | (e3 << 24);
+    *reinterpret_cast<std::uint32_t*>(sc_swz_out + sf_swz_off(r, tid >> 2, 16u)) = sw;
+  }
+}
+
+}  // namespace
+
+void launch_quant_bf16_to_mxfp8(const void* x_bf16, std::uint8_t* q_out, std::uint8_t* sc_out,
+                                std::uint32_t rows, std::uint32_t K, void* stream) {
+  if (rows == 0u || K == 0u) return;
+  const std::uint32_t m_pad = (rows + 127u) & ~127u;
+  const std::uint32_t k_blks = K >> 5;
+  dim3 grid((k_blks + 63u) / 64u, m_pad, 1u);
+  quant_bf16_to_mxfp8_kernel<<<grid, 64u, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(x_bf16), q_out, sc_out, rows, K);
+}
+
+void launch_rms_norm_offset_quant_mxfp8(const void* x_bf16, const void* w_bf16,
+                                        void* normed_bf16_opt, std::uint8_t* mx8_q_out,
+                                        std::uint8_t* mx8_sc_out, std::uint32_t rows,
+                                        std::uint32_t dim, float eps, void* stream) {
+  if (rows == 0u) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  if (dim == 2048u) {
+    const std::uint32_t m_pad = (rows + 127u) & ~127u;
+    pdl_launch(rms_norm_offset_quant_mxfp8_2048_kernel, dim3(m_pad), dim3(256u), 0, s,
+               static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(w_bf16),
+               static_cast<__nv_bfloat16*>(normed_bf16_opt), mx8_q_out, mx8_sc_out, rows, eps);
+    return;
+  }
+  launch_rms_norm_offset(x_bf16, w_bf16, normed_bf16_opt, rows, dim, eps, stream);
+  launch_quant_bf16_to_mxfp8(normed_bf16_opt, mx8_q_out, mx8_sc_out, rows, dim, stream);
+}
+
+void launch_silu_mul_packed_quant_mxfp8_lin(const void* gu_bf16, std::uint8_t* q_out,
+                                            std::uint8_t* sc_lin_out, std::uint32_t rows,
+                                            std::uint32_t I, void* stream) {
+  if (rows == 0u || I != 512u) return;
+  pdl_launch(silu_mul_packed_quant_mxfp8_lin_512_kernel, dim3(rows), dim3(64u), 0,
+             static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16*>(gu_bf16),
+             q_out, sc_lin_out, rows);
+}
+
+void launch_silu_mul_packed_quant_mxfp8_swz(const void* gu_bf16, std::uint8_t* q_out,
+                                            std::uint8_t* sc_swz_out, std::uint32_t rows,
+                                            std::uint32_t I, void* stream) {
+  if (rows == 0u || I == 0u) return;
+  const std::uint32_t m_pad = (rows + 127u) & ~127u;
+  if (I == 512u) {
+    pdl_launch(silu_mul_packed_quant_mxfp8_swz_512_kernel, dim3(m_pad), dim3(64u), 0,
+               static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16*>(gu_bf16),
+               q_out, sc_swz_out, rows);
+  }
 }
 
 }  // namespace glitter::minicpmo

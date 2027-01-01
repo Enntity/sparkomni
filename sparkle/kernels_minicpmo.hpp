@@ -27,6 +27,9 @@ struct Nvfp4LinearView {
   const std::uint8_t* s_swz{nullptr};  // cuBLASLt 128x4 swizzled UE4M3 scales (for W4A4 prefill)
   float s2{1.0f};                      // Global weight scale_2
   const void* bf16{nullptr};           // Optional BF16 fallback when dense_dtype == bf16
+  const std::uint8_t* mx8_q{nullptr};  // Optional MXFP8 E4M3 [N, K]
+  const std::uint8_t* mx8_sc{nullptr};     // Optional MXFP8 UE8M0 [N, K/32]
+  const std::uint8_t* mx8_sc_swz{nullptr}; // Optional cuBLASLt 128x4 swizzled UE8M0 scales
   std::uint32_t N{0};
   std::uint32_t K{0};
 };
@@ -92,7 +95,8 @@ void launch_residual_add_rms_norm_offset_quant_fp4(
     std::uint8_t* q_out, std::uint8_t* sf_swz_out, std::uint32_t rows, std::uint32_t dim,
     float eps, float inv_g_a, void* stream, std::uint8_t* sf_linear_opt = nullptr,
     const void* shared_gate_w_opt = nullptr, float* shared_gate_scale_out = nullptr,
-    std::uint8_t* normed_fp8_opt = nullptr, float* normed_fp8_sc_opt = nullptr);
+    std::uint8_t* normed_fp8_opt = nullptr, float* normed_fp8_sc_opt = nullptr,
+    std::uint8_t* mx8_q_opt = nullptr, std::uint8_t* mx8_sc_swz_opt = nullptr);
 
 /// One-time load-time row-wise BF16 -> FP8 E4M3 quantization (`[rows, cols]` + `[rows]` scales).
 void launch_quant_bf16_to_fp8_rowwise(const void* src_bf16, std::uint8_t* dst_fp8,
@@ -165,6 +169,32 @@ void launch_silu_mul_packed_quant_fp4(const void* gate_up_bf16, std::uint8_t* q_
 void launch_dense_w4a4_streaming_bf16(const std::uint8_t* a_fp4, const std::uint8_t* a_sf_swz,
                                       float a_g_scale, const Nvfp4LinearView& w, void* out_bf16,
                                       std::uint32_t M, bool add_resid, void* stream);
+
+void launch_quant_bf16_to_mxfp8(const void* x_bf16, std::uint8_t* q_out, std::uint8_t* sc_out,
+                                std::uint32_t rows, std::uint32_t K, void* stream);
+
+void launch_rms_norm_offset_quant_mxfp8(const void* x_bf16, const void* w_bf16,
+                                        void* normed_bf16_opt, std::uint8_t* mx8_q_out,
+                                        std::uint8_t* mx8_sc_out, std::uint32_t rows,
+                                        std::uint32_t dim, float eps, void* stream);
+
+bool launch_cublaslt_mxfp8_gemm(const std::uint8_t* act_q, const std::uint8_t* act_sc_swz,
+                                const std::uint8_t* w_q, const std::uint8_t* w_sc_swz,
+                                void* out_bf16, std::uint32_t M, std::uint32_t N, std::uint32_t K,
+                                void* stream, float beta = 0.0f, void* tune_out_opt = nullptr);
+
+void launch_silu_mul_packed_quant_mxfp8_lin(const void* gu_bf16, std::uint8_t* q_out,
+                                            std::uint8_t* sc_lin_out, std::uint32_t rows,
+                                            std::uint32_t I, void* stream);
+
+void launch_moe_sh_down_mxfp8_int8_g16(const std::uint8_t* act_q, const std::uint8_t* act_sc_lin,
+                                       const Nvfp4LinearView& sh_down,
+                                       const float* precomp_sh_scale_opt, void* sh_out_int8_buf,
+                                       std::uint32_t M, void* stream);
+
+void launch_silu_mul_packed_quant_mxfp8_swz(const void* gu_bf16, std::uint8_t* q_out,
+                                            std::uint8_t* sc_swz_out, std::uint32_t rows,
+                                            std::uint32_t I, void* stream);
 
 /// Wave P6-6 Head-Major INT8-g16 `gdn_qkvz` W4A4 GEMM (`[N/128, M, 128]` int8 + `[N/128, M, 8]` fp16).
 void launch_gdn_qkvz_w4a4_hm_i8(const std::uint8_t* a_fp4, const std::uint8_t* a_sf_swz,
@@ -274,7 +304,9 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                         const std::uint8_t* ba_a_fp4_opt = nullptr,
                         const std::uint8_t* ba_a_sf_swz_opt = nullptr, float ba_a_g_scale = 1.0f,
                         const void* qkvz_hm_i8_sc_opt = nullptr,
-                        const void* hm_z_q_opt = nullptr);
+                        const void* hm_z_q_opt = nullptr, bool out_is_mx8 = false,
+                        bool ba_is_mx8 = false, void* ckpt_h_opt = nullptr,
+                        float* ckpt_conv_opt = nullptr, std::uint32_t ckpt_len = 0u);
 
 void launch_gdn_decode_fused(void* h_state, bool h_is_bf16, float* conv_state,
                              const void* qkv_bf16, const void* conv_w_bf16, const void* ba_in_bf16,
@@ -363,7 +395,7 @@ void launch_attn_prefill_fp8_tc(
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, bool force_dense, void* stream,
     std::uint32_t gate_tok_stride = 0u, std::uint32_t gate_head_stride = 0u,
-    const std::uint8_t* q_fp8_opt = nullptr, const float* q_sc_opt = nullptr);
+    const std::uint8_t* q_fp8_opt = nullptr, const float* q_sc_opt = nullptr, bool out_is_mx8 = false);
 
 /// Exact BF16 FlashAttention-2 prefill (`16Q/2KV/HD=256`) for parity verification / short sequences.
 void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,
@@ -471,7 +503,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                              const float* precomp_sh_scale_opt = nullptr,
                              bool shared_out_prescaled = false,
                              bool shared_out_is_int8 = false,
-                             void* wait_event_before_unperm = nullptr);
+                             void* wait_event_before_unperm = nullptr, bool next_is_mx8 = false);
 
 /// Persistent double-buffered TC3 MoE decode/verify (`K=1..64`, `.ca.L2::256B`, shared expert fused)
 /// + fused top-8 slot blend + `sigmoid(shared_gate)*shared` + residual add + optional DSpark tap

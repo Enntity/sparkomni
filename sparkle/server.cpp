@@ -2795,6 +2795,7 @@ int run_omni_http_server(const OmniServerConfig& cfg) {
      << ",\"vision_loaded\":" << (engine.vision_loaded() ? "true" : "false")
      << ",\"tts_loaded\":" << (engine.tts_loaded() ? "true" : "false")
      << ",\"fp8_lm_head\":" << (engine.fp8_lm_head() ? "true" : "false")
+     << ",\"prefill_mxfp8\":" << (engine.prefill_mxfp8() ? "true" : "false")
      << ",\"attention_mode\":\"" << engine.attention_mode() << "\""
      << ",\"cuda_graphs\":" << (engine.cuda_graphs_enabled() ? "true" : "false") << "}";
 

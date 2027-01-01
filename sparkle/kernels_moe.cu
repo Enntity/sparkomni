@@ -1302,6 +1302,216 @@ __global__ void __launch_bounds__(512, 1) minicpmo_fused_router_gemm_softmax_top
 }
 
 // Super-fused INT8-16 prefill MoE epilogue for H == 2048 (-44% DRAM vs BF16, 100% bit-deterministic!)
+
+// ── SM121 Native MXFP8 (E4M3 x E4M3 + UE8M0 block-32 scales) 128x128 2-bar Streaming GEMM ──
+struct __align__(16) DenseMx8Smem {
+  unsigned char a[2][128][64];
+  unsigned char b[2][128][64];
+  unsigned char as[2][128][4];
+  unsigned char bs[2][128][4];
+};
+
+__device__ __forceinline__ unsigned int mx8_swz(unsigned int r, unsigned int j) {
+  return j ^ ((r >> 1) & 3u);
+}
+__device__ __forceinline__ unsigned long long mx8_pol_el() {
+  unsigned long long p = 0ull;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void mx8_cp16(void* dst, const void* src, bool pred,
+                                         unsigned long long pol) {
+  unsigned int d = static_cast<unsigned int>(__cvta_generic_to_shared(dst));
+  asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }"
+               : "+r"(d));
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+               :: "r"(d), "l"(src), "r"(pred ? 16u : 0u), "l"(pol));
+}
+__device__ __forceinline__ void mx8_cp4(void* dst, const void* src, bool pred) {
+  const unsigned int d = static_cast<unsigned int>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+               :: "r"(d), "l"(src), "r"(pred ? 4u : 0u));
+}
+__device__ __forceinline__ void mx8_ldsm_x4(const void* row, unsigned int& r0, unsigned int& r1,
+                                            unsigned int& r2, unsigned int& r3) {
+  const unsigned int a = static_cast<unsigned int>(__cvta_generic_to_shared(row));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void mx8_mma(float (&c)[4], unsigned int a0, unsigned int a1,
+                                        unsigned int a2, unsigned int a3, unsigned int b0,
+                                        unsigned int b1, unsigned int sfa, unsigned int sfb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%11},{0,0};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+__global__ void __launch_bounds__(256, 2) minicpmo_moe_mx8_sh_down_int8_g16_128_2bar(
+    const std::uint8_t* __restrict__ A, const std::uint8_t* __restrict__ As,
+    const std::uint8_t* __restrict__ B, const std::uint8_t* __restrict__ Bs,
+    const float* __restrict__ sh_scale_opt,
+    signed char* __restrict__ C_q, __half* __restrict__ C_sc,
+    std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+  const unsigned int m0 = blockIdx.y * 128u;
+  if (m0 >= M) return;
+  const unsigned int n0 = blockIdx.x * 128u;
+  const unsigned int count = (M - m0 < 128u) ? (M - m0) : 128u;
+  __shared__ __align__(16) DenseMx8Smem sm;
+  const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+  const unsigned int steps = K >> 6, ks = K >> 5;
+  const unsigned long long pel = mx8_pol_el();
+
+  const unsigned int r0 = tid >> 2, j = tid & 3u, r1 = r0 + 64u;
+  const bool ok0 = (r0 < count), ok1 = (r1 < count);
+  const unsigned char* a0_src = A + static_cast<std::size_t>(m0 + (ok0 ? r0 : 0u)) * K + 16u * j;
+  const unsigned char* a1_src = A + static_cast<std::size_t>(m0 + (ok1 ? r1 : 0u)) * K + 16u * j;
+  const unsigned int a0_off = r0 * 64u + 16u * mx8_swz(r0, j);
+  const unsigned int a1_off = r1 * 64u + 16u * mx8_swz(r1, j);
+  const unsigned char* b0_src = B + static_cast<std::size_t>(n0 + r0) * K + 16u * j;
+  const unsigned char* b1_src = B + static_cast<std::size_t>(n0 + r1) * K + 16u * j;
+  const bool is_as = (tid < 128u);
+  const unsigned int sr = tid & 127u;
+  const bool s_ok = is_as ? (sr < count) : true;
+  const unsigned char* s_row_ptr = is_as
+      ? (As + static_cast<std::size_t>(m0 + (s_ok ? sr : 0u)) * ks)
+      : (Bs + static_cast<std::size_t>(n0 + sr) * ks);
+
+  auto issue = [&](unsigned int s, unsigned int buf) __attribute__((always_inline)) {
+    const unsigned int kb = s * 64u;
+    mx8_cp16(&sm.a[buf][0][0] + a0_off, a0_src + kb, ok0, pel);
+    mx8_cp16(&sm.a[buf][0][0] + a1_off, a1_src + kb, ok1, pel);
+    mx8_cp16(&sm.b[buf][0][0] + a0_off, b0_src + kb, true, pel);
+    mx8_cp16(&sm.b[buf][0][0] + a1_off, b1_src + kb, true, pel);
+    if ((s & 1u) == 0u) {
+      const unsigned int sb = (s >> 1) & 1u;
+      mx8_cp4(is_as ? &sm.as[sb][sr][0] : &sm.bs[sb][sr][0], s_row_ptr + (s >> 1) * 4u, s_ok);
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+
+  float acc[16][4];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+
+  const unsigned int mp = lane >> 3;
+  const unsigned int n0l = wn * 16u + (mp >> 1) * 8u + (lane & 7u), n1l = 64u + n0l;
+  const unsigned int rl_base = wm * 64u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
+  const unsigned int ra_base = wm * 64u + q + 8u * (c & 1u);
+  const unsigned int nc0 = wn * 16u + q, nc1 = nc0 + 8u, nc2 = 64u + nc0, nc3 = 64u + nc1;
+
+  issue(0u, 0u);
+  for (unsigned int s = 0u; s < steps; ++s) {
+    const unsigned int buf = s & 1u;
+    if (s + 1u < steps) issue(s + 1u, buf ^ 1u);
+    else asm volatile("cp.async.commit_group;");
+    asm volatile("cp.async.wait_group 1;");
+    __syncthreads();
+    const unsigned int sb = (s >> 1) & 1u;
+#pragma unroll
+    for (unsigned int kk = 0u; kk < 2u; ++kk) {
+      const unsigned int j0 = 2u * kk, j1 = j0 + 1u;
+      const unsigned int sk = 2u * (s & 1u) + kk;
+      const unsigned int jb = (mp & 1u) ? j1 : j0, ja = (lane >> 4) ? j1 : j0;
+      unsigned int b[4][2], sfb[4];
+      mx8_ldsm_x4(&sm.b[buf][n0l][16u * mx8_swz(n0l, jb)], b[0][0], b[0][1], b[1][0], b[1][1]);
+      mx8_ldsm_x4(&sm.b[buf][n1l][16u * mx8_swz(n1l, jb)], b[2][0], b[2][1], b[3][0], b[3][1]);
+      sfb[0] = sm.bs[sb][nc0][sk]; sfb[1] = sm.bs[sb][nc1][sk];
+      sfb[2] = sm.bs[sb][nc2][sk]; sfb[3] = sm.bs[sb][nc3][sk];
+      unsigned int a0, a1, a2, a3, sfa;
+      mx8_ldsm_x4(&sm.a[buf][rl_base][16u * mx8_swz(rl_base, ja)], a0, a1, a2, a3);
+      sfa = sm.as[sb][ra_base][sk];
+#pragma unroll
+      for (unsigned int mt = 0u; mt < 4u; ++mt) {
+        unsigned int na0, na1, na2, na3, nsfa;
+        if (mt < 3u) {
+          const unsigned int nrl = rl_base + (mt + 1u) * 16u;
+          mx8_ldsm_x4(&sm.a[buf][nrl][16u * mx8_swz(nrl, ja)], na0, na1, na2, na3);
+          nsfa = sm.as[sb][ra_base + (mt + 1u) * 16u][sk];
+        }
+#pragma unroll
+        for (unsigned int j2 = 0u; j2 < 4u; ++j2)
+          mx8_mma(acc[mt * 4u + j2], a0, a1, a2, a3, b[j2][0], b[j2][1], sfa, sfb[j2]);
+        a0 = na0; a1 = na1; a2 = na2; a3 = na3; sfa = nsfa;
+      }
+    }
+    __syncthreads();
+  }
+  asm volatile("cp.async.wait_group 0;");
+
+  signed char* sq = reinterpret_cast<signed char*>(&sm.a[0][0][0]);
+  __half* ss = reinterpret_cast<__half*>(&sm.b[0][0][0]);
+  float* s_rs = reinterpret_cast<float*>(&sm.as[0][0][0]);
+  if (tid < 128u) s_rs[tid] = (sh_scale_opt != nullptr && tid < count) ? sh_scale_opt[m0 + tid] : 1.0f;
+  __syncthreads();
+#pragma unroll
+  for (unsigned int mt = 0u; mt < 4u; ++mt) {
+#pragma unroll
+    for (unsigned int half = 0u; half < 2u; ++half) {
+      const unsigned int g16 = half * 4u + wn;
+#pragma unroll
+      for (unsigned int h = 0u; h < 2u; ++h) {
+        const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+        const float ra = s_rs[lr];
+        const float v0 = acc[mt * 4u + half * 2u + 0u][2u * h + 0u];
+        const float v1 = acc[mt * 4u + half * 2u + 0u][2u * h + 1u];
+        const float v2 = acc[mt * 4u + half * 2u + 1u][2u * h + 0u];
+        const float v3 = acc[mt * 4u + half * 2u + 1u][2u * h + 1u];
+        float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+        am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+        const __half sh = __float2half_rn(am * fabsf(ra) * (1.0f / 127.0f));
+        const float dec = __half2float(sh);
+        const float sqf = (dec > 0.0f) ? __fmul_rn(ra, __frcp_rn(dec)) : 0.0f;
+        auto q8 = [&](float x) -> unsigned int {
+          int iv = __float2int_rn(fminf(fmaxf(__fmul_rn(x, sqf), -127.0f), 127.0f));
+          return static_cast<unsigned int>(iv & 0xFF);
+        };
+        *reinterpret_cast<unsigned short*>(sq + lr * 128u + g16 * 16u + 2u * c) =
+            static_cast<unsigned short>(q8(v0) | (q8(v1) << 8));
+        *reinterpret_cast<unsigned short*>(sq + lr * 128u + g16 * 16u + 8u + 2u * c) =
+            static_cast<unsigned short>(q8(v2) | (q8(v3) << 8));
+        if (c == 0u) ss[lr * 8u + g16] = sh;
+      }
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (unsigned int p = 0u; p < 4u; ++p) {
+    const unsigned int idx = p * 256u + tid;
+    const unsigned int lr = idx >> 3, c16 = (idx & 7u) * 16u;
+    if (lr < count) {
+      const uint4 v = *reinterpret_cast<const uint4*>(sq + lr * 128u + c16);
+      void* dst = C_q + static_cast<std::size_t>(m0 + lr) * N + n0 + c16;
+      asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                   :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    }
+  }
+  if (tid < count) {
+    const uint4 sv = *reinterpret_cast<const uint4*>(ss + tid * 8u);
+    void* sdst = C_sc + static_cast<std::size_t>(m0 + tid) * (N >> 4) + (n0 >> 4);
+    asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(sdst), "r"(sv.x), "r"(sv.y), "r"(sv.z), "r"(sv.w));
+  }
+}
+
+__device__ __forceinline__ unsigned char moe_mx8_ue8m0(float amax, float& inv_s) {
+  if (!(amax > 0.0f)) { inv_s = 0.0f; return 127u; }
+  const unsigned int u = __float_as_uint(amax * (1.0f / 448.0f));
+  unsigned int eb = ((u + 0x007FFFFFu) >> 23) & 0xFFu;
+  if (eb < 1u) eb = 1u;
+  if (eb > 253u) eb = 253u;
+  inv_s = __uint_as_float((254u - eb) << 23);
+  return static_cast<unsigned char>(eb);
+}
+__device__ __forceinline__ unsigned int moe_pack4_e4m3(float a0, float a1, float a2, float a3) {
+  unsigned short h0, h1;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h0) : "f"(a1), "f"(a0));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h1) : "f"(a3), "f"(a2));
+  return static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16);
+}
+
 __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_int8_resid_norm_fp4_kernel(
     const signed char* __restrict__ expert_q,         // [slots, 2048] int8
     const __half* __restrict__ expert_sc,             // [slots, 128] fp16
@@ -1318,7 +1528,8 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_int8_resid_n
     __nv_bfloat16* __restrict__ next_normed_opt,      // [tokens, 2048] or nullptr
     std::uint8_t* __restrict__ next_fp4_q_opt,        // [tokens, 1024] or nullptr
     std::uint8_t* __restrict__ next_sf_swz_opt,       // swizzled [m_pad, 128] or nullptr
-    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a) {
+    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a,
+    bool next_is_mx8 = false) {
   atlas_pdl_enter();
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
@@ -1327,9 +1538,16 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_int8_resid_n
 
   if (token >= num_tokens) {
     if (next_sf_swz_opt != nullptr) {
-      const std::uint32_t kb = tid >> 1;
-      if ((lane & 7u) == 0u && kb < 128u) {
-        *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+      if (next_is_mx8) {
+        const std::uint32_t kb = tid >> 2;
+        if ((lane & 15u) == 0u && kb < 64u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 64u)) = 0u;
+        }
+      } else {
+        const std::uint32_t kb = tid >> 1;
+        if ((lane & 7u) == 0u && kb < 128u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+        }
       }
     }
     return;
@@ -1458,7 +1676,23 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_int8_resid_n
   if (next_normed_opt != nullptr) {
     *reinterpret_cast<uint4*>(next_normed_opt + row_off) = norm_v;
   }
-  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
+  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr && next_is_mx8) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    float inv_s;
+    const unsigned char eb = moe_mx8_ue8m0(amax, inv_s);
+    const unsigned int p0 = moe_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+    const unsigned int p1 = moe_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+    reinterpret_cast<uint2*>(next_fp4_q_opt + static_cast<std::size_t>(token) * 2048u)[tid] = make_uint2(p0, p1);
+    const unsigned int eb_u = eb;
+    const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 4);
+    const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 8);
+    const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 12);
+    if ((lane & 15u) == 0u) {
+      const std::uint32_t sw = eb_u | (e1 << 8) | (e2 << 16) | (e3 << 24);
+      *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid >> 2, 64u)) = sw;
+    }
+  } else if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     const float inv_g6 = inv_g_a * (1.0f / 6.0f);
     const float g_a = __frcp_rn(inv_g_a);
@@ -1506,7 +1740,8 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_fp8_resid_no
     __nv_bfloat16* __restrict__ next_normed_opt,      // [tokens, 2048] or nullptr
     std::uint8_t* __restrict__ next_fp4_q_opt,        // [tokens, 1024] or nullptr
     std::uint8_t* __restrict__ next_sf_swz_opt,       // swizzled [m_pad, 128] or nullptr
-    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a) {
+    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a,
+    bool next_is_mx8 = false) {
   atlas_pdl_enter();
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
@@ -1515,9 +1750,16 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_fp8_resid_no
 
   if (token >= num_tokens) {
     if (next_sf_swz_opt != nullptr) {
-      const std::uint32_t kb = tid >> 1;
-      if ((lane & 7u) == 0u && kb < 128u) {
-        *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+      if (next_is_mx8) {
+        const std::uint32_t kb = tid >> 2;
+        if ((lane & 15u) == 0u && kb < 64u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 64u)) = 0u;
+        }
+      } else {
+        const std::uint32_t kb = tid >> 1;
+        if ((lane & 7u) == 0u && kb < 128u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+        }
       }
     }
     return;
@@ -1703,7 +1945,23 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_fp8_resid_no
   if (next_normed_opt != nullptr) {
     *reinterpret_cast<uint4*>(next_normed_opt + row_off) = norm_v;
   }
-  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
+  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr && next_is_mx8) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    float inv_s;
+    const unsigned char eb = moe_mx8_ue8m0(amax, inv_s);
+    const unsigned int p0 = moe_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+    const unsigned int p1 = moe_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+    reinterpret_cast<uint2*>(next_fp4_q_opt + static_cast<std::size_t>(token) * 2048u)[tid] = make_uint2(p0, p1);
+    const unsigned int eb_u = eb;
+    const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 4);
+    const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 8);
+    const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 12);
+    if ((lane & 15u) == 0u) {
+      const std::uint32_t sw = eb_u | (e1 << 8) | (e2 << 16) | (e3 << 24);
+      *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid >> 2, 64u)) = sw;
+    }
+  } else if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     const float inv_g6 = inv_g_a * (1.0f / 6.0f);
     const float g_a = __frcp_rn(inv_g_a);
@@ -1759,7 +2017,8 @@ __global__ void __launch_bounds__(128) minicpmo_moe_unpermute_blend_int6_g16_res
     __nv_bfloat16* __restrict__ next_normed_opt,      // [tokens, 2048] or nullptr
     std::uint8_t* __restrict__ next_fp4_q_opt,        // [tokens, 1024] or nullptr
     std::uint8_t* __restrict__ next_sf_swz_opt,       // swizzled [m_pad, 128] or nullptr
-    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a) {
+    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a,
+    bool next_is_mx8 = false) {
   atlas_pdl_enter();
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
@@ -1767,8 +2026,14 @@ __global__ void __launch_bounds__(128) minicpmo_moe_unpermute_blend_int6_g16_res
   const std::uint32_t warp = tid >> 5;
 
   if (token >= num_tokens) {
-    if (next_sf_swz_opt != nullptr && (lane & 3u) == 0u) {
-      *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid, 128u)) = 0u;
+    if (next_sf_swz_opt != nullptr) {
+      if (next_is_mx8) {
+        if ((lane & 7u) == 0u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid >> 1, 64u)) = 0u;
+        }
+      } else if ((lane & 3u) == 0u) {
+        *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid, 128u)) = 0u;
+      }
     }
     return;
   }
@@ -1980,7 +2245,24 @@ __global__ void __launch_bounds__(128) minicpmo_moe_unpermute_blend_int6_g16_res
     *reinterpret_cast<uint4*>(next_normed_opt + row_off) = norm_v0;
     *reinterpret_cast<uint4*>(next_normed_opt + row_off + 8u) = norm_v1;
   }
-  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
+  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr && next_is_mx8) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    float inv_s;
+    const unsigned char eb = moe_mx8_ue8m0(amax, inv_s);
+    const unsigned int p0 = moe_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+    const unsigned int p1 = moe_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+    const unsigned int p2 = moe_pack4_e4m3(y[8]*inv_s, y[9]*inv_s, y[10]*inv_s, y[11]*inv_s);
+    const unsigned int p3 = moe_pack4_e4m3(y[12]*inv_s, y[13]*inv_s, y[14]*inv_s, y[15]*inv_s);
+    reinterpret_cast<uint4*>(next_fp4_q_opt + static_cast<std::size_t>(token) * 2048u)[tid] = make_uint4(p0, p1, p2, p3);
+    const unsigned int eb_u = eb;
+    const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 2);
+    const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 4);
+    const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 6);
+    if ((lane & 7u) == 0u) {
+      const std::uint32_t sw = eb_u | (e1 << 8) | (e2 << 16) | (e3 << 24);
+      *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid >> 1, 64u)) = sw;
+    }
+  } else if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
     const float inv_g6 = inv_g_a * (1.0f / 6.0f);
     const float g_a = __frcp_rn(inv_g_a);
     float f8_val;
@@ -2059,7 +2341,8 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
     __nv_bfloat16* __restrict__ next_normed_opt,      // [tokens, 2048] or nullptr
     std::uint8_t* __restrict__ next_fp4_q_opt,        // [tokens, 1024] or nullptr
     std::uint8_t* __restrict__ next_sf_swz_opt,       // swizzled [m_pad, 128] or nullptr
-    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a) {
+    std::uint32_t num_tokens, std::uint32_t top_k, float rms_eps, float inv_g_a,
+    bool next_is_mx8 = false) {
   atlas_pdl_enter();
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
@@ -2068,9 +2351,16 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
 
   if (token >= num_tokens) {
     if (next_sf_swz_opt != nullptr) {
-      const std::uint32_t kb = tid >> 1;
-      if ((lane & 7u) == 0u && kb < 128u) {
-        *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+      if (next_is_mx8) {
+        const std::uint32_t kb = tid >> 2;
+        if ((lane & 15u) == 0u && kb < 64u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 64u)) = 0u;
+        }
+      } else {
+        const std::uint32_t kb = tid >> 1;
+        if ((lane & 7u) == 0u && kb < 128u) {
+          *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, kb, 128u)) = 0u;
+        }
       }
     }
     return;
@@ -2203,7 +2493,23 @@ __global__ void __launch_bounds__(256) minicpmo_moe_unpermute_blend_resid_norm_f
   if (next_normed_opt != nullptr) {
     *reinterpret_cast<uint4*>(next_normed_opt + row_off) = norm_v;
   }
-  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
+  if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr && next_is_mx8) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    float inv_s;
+    const unsigned char eb = moe_mx8_ue8m0(amax, inv_s);
+    const unsigned int p0 = moe_pack4_e4m3(y[0]*inv_s, y[1]*inv_s, y[2]*inv_s, y[3]*inv_s);
+    const unsigned int p1 = moe_pack4_e4m3(y[4]*inv_s, y[5]*inv_s, y[6]*inv_s, y[7]*inv_s);
+    reinterpret_cast<uint2*>(next_fp4_q_opt + static_cast<std::size_t>(token) * 2048u)[tid] = make_uint2(p0, p1);
+    const unsigned int eb_u = eb;
+    const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 4);
+    const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 8);
+    const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb_u, 12);
+    if ((lane & 15u) == 0u) {
+      const std::uint32_t sw = eb_u | (e1 << 8) | (e2 << 16) | (e3 << 24);
+      *reinterpret_cast<std::uint32_t*>(next_sf_swz_opt + moe_sf_swz_off(token, tid >> 2, 64u)) = sw;
+    }
+  } else if (next_fp4_q_opt != nullptr && next_sf_swz_opt != nullptr) {
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     const float inv_g6 = inv_g_a * (1.0f / 6.0f);
     const float g_a = __frcp_rn(inv_g_a);
@@ -2476,6 +2782,21 @@ void launch_dense_w4a4_streaming_bf16(const std::uint8_t* a_fp4, const std::uint
   }
 }
 
+
+void launch_moe_sh_down_mxfp8_int8_g16(const std::uint8_t* act_q, const std::uint8_t* act_sc_lin,
+                                       const Nvfp4LinearView& sh_down,
+                                       const float* precomp_sh_scale_opt, void* sh_out_int8_buf,
+                                       std::uint32_t M, void* stream) {
+  if (M == 0u) return;
+  auto s = static_cast<cudaStream_t>(stream);
+  const std::uint32_t m_tiles = (M + 127u) >> 7;
+  auto* c_q = static_cast<signed char*>(sh_out_int8_buf);
+  auto* c_sc = reinterpret_cast<__half*>(c_q + static_cast<std::size_t>(M) * sh_down.N);
+  minicpmo_moe_mx8_sh_down_int8_g16_128_2bar<<<dim3(sh_down.N >> 7, m_tiles, 1u), 256u, 0u, s>>>(
+      act_q, act_sc_lin, sh_down.mx8_q, sh_down.mx8_sc, precomp_sh_scale_opt, c_q, c_sc, M,
+      sh_down.N, sh_down.K);
+}
+
 void launch_gdn_qkvz_w4a4_hm_i8(const std::uint8_t* a_fp4, const std::uint8_t* a_sf_swz,
                                 float a_g_scale, const Nvfp4LinearView& w, void* out_q_i8,
                                 void* out_sc_f16, std::uint32_t M, void* stream) {
@@ -2576,7 +2897,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                              std::uint8_t* next_fp4_q_opt, std::uint8_t* next_sf_swz_opt,
                              float rms_eps, float next_inv_g_a,
                              const float* precomp_sh_scale_opt, bool shared_out_prescaled,
-                             bool shared_out_is_int8, void* wait_event_before_unperm) {
+                             bool shared_out_is_int8, void* wait_event_before_unperm, bool next_is_mx8) {
   if (num_tokens == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
 
@@ -2695,7 +3016,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                  static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                  static_cast<const __nv_bfloat16*>(next_norm_w),
                  static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt,
-                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a);
+                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     } else if (shared_out_prescaled) {
       launch_pdl(minicpmo_moe_unpermute_blend_int6_g16_resid_norm_fp4_kernel<true, false>,
                  dim3(grid_m, 1u, 1u), dim3(128u, 1u, 1u), 0u, s,
@@ -2706,7 +3027,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                  static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                  static_cast<const __nv_bfloat16*>(next_norm_w),
                  static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt,
-                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a);
+                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     } else {
       launch_pdl(minicpmo_moe_unpermute_blend_int6_g16_resid_norm_fp4_kernel<false, false>,
                  dim3(grid_m, 1u, 1u), dim3(128u, 1u, 1u), 0u, s,
@@ -2717,7 +3038,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                  static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                  static_cast<const __nv_bfloat16*>(next_norm_w),
                  static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt,
-                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a);
+                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     }
     return;
   }
@@ -2748,7 +3069,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                  static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                  static_cast<const __nv_bfloat16*>(next_norm_w),
                  static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt,
-                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a);
+                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     } else {
       minicpmo_moe_w4a4_down_fp8_g16_tiled<<<dim3(hidden / 128u, max_tiles_128, 1u), 256u, 0u, s>>>(
           act_q_buf, act_sc_buf, reinterpret_cast<const unsigned long long*>(routed.down_q_ptrs),
@@ -2765,7 +3086,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                  static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                  static_cast<const __nv_bfloat16*>(next_norm_w),
                  static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt,
-                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a);
+                 next_sf_swz_opt, num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     }
     return;
   }
@@ -2792,7 +3113,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                static_cast<const __nv_bfloat16*>(next_norm_w),
                static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt, next_sf_swz_opt,
-               num_tokens, top_k, rms_eps, next_inv_g_a);
+               num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
     return;
   }
 
@@ -2825,7 +3146,7 @@ void launch_moe_prefill_w4a4(const void* normed_bf16, const std::uint32_t* topk_
                static_cast<__nv_bfloat16*>(dspark_taps_bf16), tap_slot, num_taps,
                static_cast<const __nv_bfloat16*>(next_norm_w),
                static_cast<__nv_bfloat16*>(next_normed_bf16_opt), next_fp4_q_opt, next_sf_swz_opt,
-               num_tokens, top_k, rms_eps, next_inv_g_a);
+               num_tokens, top_k, rms_eps, next_inv_g_a, next_is_mx8);
   } else {
     minicpmo_moe_q38_unpermute_blend<<<num_tokens, hidden / 8u, 0, s>>>(
         static_cast<const __nv_bfloat16*>(expert_down_bf16),

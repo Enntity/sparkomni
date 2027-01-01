@@ -50,6 +50,12 @@ void ensure_gdn_smem_attr() {
     cudaFuncSetAttribute(gdn_chunk_tc_dv128_megafused_bf16h_hm_zi8,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(gdn_dv128::Smem)));
+    cudaFuncSetAttribute(gdn_chunk_tc_dv128_megafused_bf16h_mx8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(gdn_dv128::Smem)));
+    cudaFuncSetAttribute(gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16_mx8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(gdn_dv128::Smem)));
     cudaFuncSetAttribute(gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(gdn_dv128::Smem)));
@@ -120,6 +126,23 @@ __global__ void gdn_prefill_conv_state_update_kernel(const __nv_bfloat16* __rest
   st[1] = fetch(base + 1);
   st[2] = fetch(base + 2);
   st[3] = fetch(base + 3);
+}
+
+__global__ void gdn_prefill_conv_state_at_hm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ qkv_hm_bf16, float* __restrict__ conv_state,
+    std::uint32_t num_tokens, std::uint32_t ckpt_len, std::uint32_t conv_dim) {
+  atlas_pdl_enter();
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) return;
+  float* st = conv_state + static_cast<std::size_t>(c) * 4u;
+  const std::uint32_t h = c >> 7;
+  const std::uint32_t col = c & 127u;
+  const int base = static_cast<int>(ckpt_len) - 4;
+  for (int k = 0; k < 4; ++k) {
+    const std::size_t row =
+        static_cast<std::size_t>(h) * num_tokens + static_cast<std::size_t>(base + k);
+    st[k] = __bfloat162float(qkv_hm_bf16[row * 128u + col]);
+  }
 }
 
 __global__ void gdn_prefill_conv_state_update_hm_bf16_kernel(
@@ -303,7 +326,7 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                         std::uint32_t head_dim, float l2_eps, float norm_eps, void* stream,
                         const std::uint8_t* ba_a_fp4_opt, const std::uint8_t* ba_a_sf_swz_opt,
                         float ba_a_g_scale, const void* qkvz_hm_i8_sc_opt,
-                        const void* hm_z_q_opt) {
+                        const void* hm_z_q_opt, bool out_is_mx8, bool ba_is_mx8, void* ckpt_h_opt, float* ckpt_conv_opt, std::uint32_t ckpt_len) {
   if (num_tokens == 0u) return;
   (void)l2_eps;
   ensure_gdn_smem_attr();
@@ -343,10 +366,16 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
     if (use_v2_path && ba_a_fp4_opt != nullptr && ba_a_sf_swz_opt != nullptr &&
         (N_ba % 64u == 0u) && (hidden_size % 64u == 0u)) {
       dim3 grid(N_ba / 64u, (num_tokens + 63u) / 64u, 1u);
-      pdl_launch(gdn_ba_gates_prefill_nvfp4_64x64_glog, grid, dim3(128), 0, s, ba_a_fp4_opt,
-                 ba_a_sf_swz_opt, static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32,
-                 dt_bias_f32, gate_beta_f32, num_tokens, N_ba, hidden_size, N_ba, num_v_heads, vpg,
-                 ba_a_g_scale);
+      if (ba_is_mx8) {
+        pdl_launch(gdn_ba_gates_prefill_mxfp8_64x64_glog, grid, dim3(128), 0, s, ba_a_fp4_opt,
+                   ba_a_sf_swz_opt, static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32,
+                   dt_bias_f32, gate_beta_f32, num_tokens, N_ba, hidden_size, N_ba, num_v_heads, vpg);
+      } else {
+        pdl_launch(gdn_ba_gates_prefill_nvfp4_64x64_glog, grid, dim3(128), 0, s, ba_a_fp4_opt,
+                   ba_a_sf_swz_opt, static_cast<const __nv_bfloat16*>(ba_w_bf16), a_log_f32,
+                   dt_bias_f32, gate_beta_f32, num_tokens, N_ba, hidden_size, N_ba, num_v_heads, vpg,
+                   ba_a_g_scale);
+      }
     } else if (N_ba % 64u == 0u && num_tokens >= 1024u) {
       dim3 grid(N_ba / 64u, (num_tokens + 63u) / 64u, 1u);
       pdl_launch(use_v2_path ? gdn_ba_gates_prefill_64x64_glog : gdn_ba_gates_prefill_64x64, grid,
@@ -377,13 +406,20 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
     const std::size_t smem_bytes = sizeof(gdn_dv128::Smem);
     if (h_is_bf16 && fuse_fp4 && hm_z_q_opt != nullptr && qkvz_hm_i8_sc_opt == nullptr &&
         gdn_supd_mode == 0) {
-      pdl_launch(gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16, grid, dim3(512), smem_bytes, s,
+      pdl_launch(out_is_mx8 ? gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16_mx8
+                            : gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16,
+                 grid, dim3(512), smem_bytes, s,
                  h_state, conv_state, static_cast<const __nv_bfloat16*>(qkvz_in_bf16),
                  static_cast<const __nv_bfloat16*>(conv_w_bf16), gate_beta_f32,
                  gate_beta_f32 + num_v_heads, static_cast<const __nv_bfloat16*>(norm_w_bf16),
                  static_cast<__nv_bfloat16*>(gdn_raw_out_bf16), out_fp4_opt, out_sf_swz_opt,
                  num_tokens, m_pad, num_k_heads, num_v_heads, 128u, 2u * num_v_heads, norm_eps,
-                 inv_g_a);
+                 inv_g_a, ckpt_h_opt, ckpt_len);
+      if (ckpt_conv_opt != nullptr && ckpt_len >= 4u && ckpt_len < num_tokens) {
+        pdl_launch(gdn_prefill_conv_state_at_hm_bf16_kernel, dim3((conv_dim + 255u) / 256u),
+                   dim3(256), 0, s, static_cast<const __nv_bfloat16*>(qkvz_in_bf16), ckpt_conv_opt,
+                   num_tokens, ckpt_len, conv_dim);
+      }
       pdl_launch(gdn_prefill_conv_state_update_hm_bf16_kernel, dim3((conv_dim + 255u) / 256u),
                  dim3(256), 0, s, static_cast<const __nv_bfloat16*>(qkvz_in_bf16), conv_state,
                  num_tokens, conv_dim);
@@ -426,7 +462,7 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       } else if (gdn_supd_mode == 1) {
         pdl_launch(gdn_chunk_tc_dv128_megafused_bf16h_uc, grid, dim3(512), smem_bytes, s, h_state,
                    conv_state, static_cast<const __nv_bfloat16*>(qkvz_in_bf16),
@@ -435,16 +471,17 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       } else {
-        pdl_launch(gdn_chunk_tc_dv128_megafused_bf16h, grid, dim3(512), smem_bytes, s, h_state,
+        pdl_launch((fuse_fp4 && out_is_mx8) ? gdn_chunk_tc_dv128_megafused_bf16h_mx8
+                                            : gdn_chunk_tc_dv128_megafused_bf16h, grid, dim3(512), smem_bytes, s, h_state,
                    conv_state, static_cast<const __nv_bfloat16*>(qkvz_in_bf16),
                    static_cast<const __nv_bfloat16*>(conv_w_bf16), gate_beta_f32,
                    gate_beta_f32 + num_v_heads, static_cast<const __nv_bfloat16*>(norm_w_bf16),
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       }
     } else {
       if (gdn_supd_mode == 2) {
@@ -455,7 +492,7 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       } else if (gdn_supd_mode == 1) {
         pdl_launch(gdn_chunk_tc_dv128_megafused_f32h_uc, grid, dim3(512), smem_bytes, s, h_state,
                    conv_state, static_cast<const __nv_bfloat16*>(qkvz_in_bf16),
@@ -464,7 +501,7 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       } else {
         pdl_launch(gdn_chunk_tc_dv128_megafused_f32h, grid, dim3(512), smem_bytes, s, h_state,
                    conv_state, static_cast<const __nv_bfloat16*>(qkvz_in_bf16),
@@ -473,8 +510,13 @@ void launch_gdn_prefill(void* h_state, bool h_is_bf16, float* h_f32_tmp, float* 
                    static_cast<__nv_bfloat16*>(gdn_raw_out_bf16),
                    fuse_fp4 ? out_fp4_opt : nullptr, fuse_fp4 ? out_sf_swz_opt : nullptr,
                    num_tokens, m_pad, num_k_heads, num_v_heads, qkvz_stride, 2u * num_v_heads,
-                   norm_eps, inv_g_a);
+                   norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
       }
+    }
+    if (ckpt_conv_opt != nullptr && ckpt_len >= 4u && ckpt_len < num_tokens) {
+      pdl_launch(gdn_prefill_conv_state_update_kernel, dim3((conv_dim + 255u) / 256u), dim3(256),
+                 0, s, static_cast<const __nv_bfloat16*>(qkvz_in_bf16), ckpt_conv_opt, ckpt_len,
+                 conv_dim, qkvz_stride);
     }
     pdl_launch(gdn_prefill_conv_state_update_kernel, dim3((conv_dim + 255u) / 256u), dim3(256), 0,
                s, static_cast<const __nv_bfloat16*>(qkvz_in_bf16), conv_state, num_tokens, conv_dim,

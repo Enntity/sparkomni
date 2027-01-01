@@ -284,3 +284,145 @@ extern "C" __global__ void __launch_bounds__(128) gdn_ba_gates_prefill_nvfp4_64x
     ba_body_nvfp4<3, true>(A_fp4, A_sf_swz, B, A_log, dt_bias, gate_out, M, N, K, gate_stride, nv,
                            vheads_per_group, a_g_scale);
 }
+
+
+struct __align__(16) BaStageMx8 {
+    unsigned char aq[64][64];
+    __nv_bfloat16 w[64][64];
+    unsigned int asf[64];
+};
+
+__device__ __forceinline__ unsigned int ba_e4m3x2_to_bf16x2(unsigned int u16, float sc) {
+    unsigned int f16x2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f16x2) : "h"(static_cast<unsigned short>(u16)));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&f16x2));
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+    return *reinterpret_cast<const unsigned int*>(&b2);
+}
+
+template <int ST = 2, bool OUTPUT_GLOG = true>
+__device__ __forceinline__ void ba_body_mxfp8(
+    const unsigned char* __restrict__ A_mx8,
+    const unsigned char* __restrict__ A_sf_swz,
+    const __nv_bfloat16* __restrict__ B,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int gate_stride,
+    unsigned int nv, unsigned int vheads_per_group) {
+    constexpr int NT = 8;
+    glitter_pdl_enter();
+    __shared__ BaStageMx8 st[ST];
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    const unsigned int t0 = blockIdx.y * 64u, n0 = blockIdx.x * 64u;
+    const unsigned int wt = warp;
+    const unsigned int k_pad = ((K >> 5) + 3u) & ~3u;
+    const int ksteps = static_cast<int>(K / 64u);
+
+    auto issue = [&](int buf, int s) {
+        const unsigned int kb = static_cast<unsigned int>(s) * 64u;
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int c = p * 128u + tid;
+            const unsigned int r = c >> 2, j = c & 3u;
+            const bool ok = (t0 + r < M);
+            bm_cp16(&st[buf].aq[r][j * 16u],
+                    A_mx8 + static_cast<size_t>(ok ? (t0 + r) : 0u) * K + kb + j * 16u, ok);
+        }
+        if ((s & 1) == 0 && tid < 64u) {
+            const bool ok = (t0 + tid < M);
+            const unsigned int r_abs = ok ? (t0 + tid) : 0u;
+            ba_cp4(&st[buf].asf[tid], A_sf_swz + ba_sf_swz_off(r_abs, static_cast<unsigned int>(s >> 1) * 4u, k_pad), ok);
+        }
+        #pragma unroll
+        for (unsigned int p = 0u; p < 4u; ++p) {
+            const unsigned int c = p * 128u + tid;
+            const unsigned int o = c >> 3, cc = (c & 7u) * 8u;
+            bm_cp16(&st[buf].w[o][cc], B + static_cast<size_t>(n0 + o) * K + kb + cc, true);
+        }
+    };
+
+    float acc[NT][4] = {};
+    #pragma unroll
+    for (int s = 0; s < ST - 1; ++s) {
+        if (s < ksteps) issue(s, s);
+        bm_commit();
+    }
+    unsigned int asf_lo = 0u, asf_hi = 0u;
+    for (int s = 0; s < ksteps; ++s) {
+        bm_wait<ST - 2>();
+        __syncthreads();
+        if (s + ST - 1 < ksteps) issue((s + ST - 1) % ST, s + ST - 1);
+        bm_commit();
+        const BaStageMx8& sb = st[s % ST];
+        const unsigned int r_lo = 16u * wt + g;
+        const unsigned int r_hi = r_lo + 8u;
+        if ((s & 1) == 0) {
+            asf_lo = sb.asf[r_lo];
+            asf_hi = sb.asf[r_hi];
+        }
+        const unsigned int s_shift = static_cast<unsigned int>(s & 1) * 16u;
+        const float slo0 = __uint_as_float(((asf_lo >> s_shift) & 0xFFu) << 23);
+        const float slo1 = __uint_as_float(((asf_lo >> (s_shift + 8u)) & 0xFFu) << 23);
+        const float shi0 = __uint_as_float(((asf_hi >> s_shift) & 0xFFu) << 23);
+        const float shi1 = __uint_as_float(((asf_hi >> (s_shift + 8u)) & 0xFFu) << 23);
+        #pragma unroll
+        for (unsigned int kk = 0u; kk < 4u; ++kk) {
+            const float scl = (kk < 2u) ? slo0 : slo1;
+            const float sch = (kk < 2u) ? shi0 : shi1;
+            const unsigned int u0 = *reinterpret_cast<const unsigned short*>(&sb.aq[r_lo][kk * 16u + 2u * t]);
+            const unsigned int u1 = *reinterpret_cast<const unsigned short*>(&sb.aq[r_hi][kk * 16u + 2u * t]);
+            const unsigned int u2 = *reinterpret_cast<const unsigned short*>(&sb.aq[r_lo][kk * 16u + 8u + 2u * t]);
+            const unsigned int u3 = *reinterpret_cast<const unsigned short*>(&sb.aq[r_hi][kk * 16u + 8u + 2u * t]);
+            const unsigned int a0 = ba_e4m3x2_to_bf16x2(u0, scl);
+            const unsigned int a1 = ba_e4m3x2_to_bf16x2(u1, sch);
+            const unsigned int a2 = ba_e4m3x2_to_bf16x2(u2, scl);
+            const unsigned int a3 = ba_e4m3x2_to_bf16x2(u3, sch);
+            #pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const __nv_bfloat16* br = &sb.w[8 * j + g][kk * 16u + 2u * t];
+                bm_mma(acc[j], a0, a1, a2, a3,
+                       *reinterpret_cast<const unsigned int*>(br),
+                       *reinterpret_cast<const unsigned int*>(br + 8));
+            }
+        }
+    }
+
+    const unsigned int group_dim_ba = 2u * vheads_per_group;
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned int tok = t0 + 16u * wt + g + 8u * (i >> 1);
+            const unsigned int n = n0 + 8u * j + 2u * t + (i & 1u);
+            if (tok >= M) continue;
+            const float result = acc[j][i];
+            const unsigned int within_group = n % group_dim_ba, group = n / group_dim_ba;
+            float* gate_tok = gate_out + static_cast<size_t>(tok) * gate_stride;
+            if (within_group < vheads_per_group) {
+                const unsigned int vh = group * vheads_per_group + within_group;
+                gate_tok[nv + vh] = 1.0f / (1.0f + __expf(-result));
+            } else {
+                const unsigned int vh = group * vheads_per_group + (within_group - vheads_per_group);
+                const float A_val = __expf(fminf(A_log[vh], 20.0f));
+                const float dt = __logf(1.0f + __expf(fminf(result + dt_bias[vh], 20.0f)));
+                const float g_log = fmaxf(-A_val * dt, -69.0775528f);
+                gate_tok[vh] = OUTPUT_GLOG ? g_log : __expf(g_log);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) gdn_ba_gates_prefill_mxfp8_64x64_glog(
+    const unsigned char* __restrict__ A_mx8,
+    const unsigned char* __restrict__ A_sf_swz,
+    const __nv_bfloat16* __restrict__ B,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int gate_stride,
+    unsigned int nv, unsigned int vheads_per_group) {
+    ba_body_mxfp8<2, true>(A_mx8, A_sf_swz, B, A_log, dt_bias, gate_out, M, N, K, gate_stride, nv,
+                           vheads_per_group);
+}

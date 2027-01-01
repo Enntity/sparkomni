@@ -544,7 +544,7 @@ __device__ __forceinline__ void stage_state_hi_x2(const float (&S)[8][4], bf16* 
 }
 
 // SUPD_MODE: 0 = full 3-MMA HILO (exact), 1 = 2-MMA UC_ONLY (Rh+Rl, BF16 K*dec), 2 = 1-MMA BF16
-template <bool H_BF16, bool INPUT_IS_GLOG, int SUPD_MODE, bool HEAD_MAJOR = false>
+template <bool H_BF16, bool INPUT_IS_GLOG, int SUPD_MODE, bool HEAD_MAJOR = false, bool OUT_MX8 = false>
 __device__ __forceinline__ void gdn_dv128_megafused_impl(
     void* __restrict__ h_state_void,
     const float* __restrict__ conv_state,
@@ -557,7 +557,8 @@ __device__ __forceinline__ void gdn_dv128_megafused_impl(
     uint8_t* __restrict__ out_fp4_opt,
     uint8_t* __restrict__ out_sf_swz_opt,
     unsigned int seq_len, unsigned int m_pad, unsigned int num_k_heads, unsigned int num_v_heads,
-    unsigned int qkvz_stride, unsigned int gb_stride, float norm_eps, float inv_g_a) {
+    unsigned int qkvz_stride, unsigned int gb_stride, float norm_eps, float inv_g_a,
+    void* __restrict__ ckpt_h_opt = nullptr, unsigned int ckpt_len = 0u) {
   const int vh = blockIdx.y;
   if (vh >= static_cast<int>(num_v_heads) || seq_len == 0u) return;
 
@@ -1080,43 +1081,79 @@ __device__ __forceinline__ void gdn_dv128_megafused_impl(
           asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rs1) : "f"(__fadd_rn(1.0f, e1)));
           asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rs2) : "f"(__fadd_rn(1.0f, e2)));
           asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rs3) : "f"(__fadd_rn(1.0f, e3)));
-          const float y0 = x0.x * inv_rms * nw[0] * (z0.x * rs0);
-          const float y1 = x0.y * inv_rms * nw[1] * (z0.y * rs1);
-          const float y2 = x1.x * inv_rms * nw[2] * (z1.x * rs2);
-          const float y3 = x1.y * inv_rms * nw[3] * (z1.y * rs3);
-          float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-          float f8_val;
-          const unsigned int s0 = f32_to_e4m3_fast(amax * inv_g6, f8_val);
-          const float dec = __fmul_rn(f8_val, g_a);
-          const float inv = (dec > 0.0f) ? rcp_fast(dec) : 0.0f;
-          unsigned int b0, b1;
-          asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
-              : "=r"(b0)
-              : "f"(__fmul_rn(y0, inv)), "f"(__fmul_rn(y1, inv)));
-          asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
-              : "=r"(b1)
-              : "f"(__fmul_rn(y2, inv)), "f"(__fmul_rn(y3, inv)));
-          const uint32_t p16 = b0 | (b1 << 8);
-          const uint32_t peer = __shfl_xor_sync(0xFFFFFFFFu, p16, 1);
-          const uint32_t p32 = p16 | (peer << 16);
-          const uint32_t p32_hi = __shfl_xor_sync(0xFFFFFFFFu, p32, 2);
-          if ((lane & 3u) == 0u) {
-            void* dst = reinterpret_cast<uint2*>(
-                            out_fp4_opt + static_cast<size_t>(r_abs) * 2048u + vh * 64u) +
-                        (lane >> 2);
-            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
-                         :: "l"(dst), "r"(p32), "r"(p32_hi));
-          }
-          const unsigned int s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 4);
-          const unsigned int s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 8);
-          const unsigned int s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 12);
-          if ((lane & 15u) == 0u) {
-            const unsigned int kb = static_cast<unsigned int>(vh) * 8u + (lane >> 2);
-            const uint32_t sw = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
-            void* sdst = out_sf_swz_opt + sf_swz_off(r_abs, kb, kPad);
-            asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(sdst), "r"(sw));
+          float y0 = x0.x * inv_rms * nw[0] * (z0.x * rs0);
+          float y1 = x0.y * inv_rms * nw[1] * (z0.y * rs1);
+          float y2 = x1.x * inv_rms * nw[2] * (z1.x * rs2);
+          float y3 = x1.y * inv_rms * nw[3] * (z1.y * rs3);
+          if constexpr (OUT_MX8) {
+            float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+            unsigned int eb = 127u;
+            float inv_s = 0.0f;
+            if (amax > 0.0f) {
+              const unsigned int u = __float_as_uint(amax * (1.0f / 448.0f));
+              eb = ((u + 0x007FFFFFu) >> 23) & 0xFFu;
+              if (eb < 1u) eb = 1u;
+              if (eb > 253u) eb = 253u;
+              inv_s = __uint_as_float((254u - eb) << 23);
+            }
+            unsigned short h0, h1;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h0) : "f"(__fmul_rn(y1, inv_s)), "f"(__fmul_rn(y0, inv_s)));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(h1) : "f"(__fmul_rn(y3, inv_s)), "f"(__fmul_rn(y2, inv_s)));
+            const uint32_t q4 = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            const uint32_t q4_1 = __shfl_down_sync(0xFFFFFFFFu, q4, 1);
+            const uint32_t q4_2 = __shfl_down_sync(0xFFFFFFFFu, q4, 2);
+            const uint32_t q4_3 = __shfl_down_sync(0xFFFFFFFFu, q4, 3);
+            if ((lane & 3u) == 0u) {
+              void* dst = out_fp4_opt + static_cast<size_t>(r_abs) * 4096u + vh * 128u + lane * 4u;
+              asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                           :: "l"(dst), "r"(q4), "r"(q4_1), "r"(q4_2), "r"(q4_3));
+            }
+            const unsigned int e1 = __shfl_down_sync(0xFFFFFFFFu, eb, 8);
+            const unsigned int e2 = __shfl_down_sync(0xFFFFFFFFu, eb, 16);
+            const unsigned int e3 = __shfl_down_sync(0xFFFFFFFFu, eb, 24);
+            if (lane == 0u) {
+              const uint32_t ew = eb | (e1 << 8) | (e2 << 16) | (e3 << 24);
+              void* sdst = out_sf_swz_opt + sf_swz_off(r_abs, static_cast<unsigned int>(vh) * 4u, 128u);
+              asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(sdst), "r"(ew));
+            }
+          } else {
+            float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            float f8_val;
+            const unsigned int s0 = f32_to_e4m3_fast(amax * inv_g6, f8_val);
+            const float dec = __fmul_rn(f8_val, g_a);
+            const float inv = (dec > 0.0f) ? rcp_fast(dec) : 0.0f;
+            unsigned int b0, b1;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+                : "=r"(b0)
+                : "f"(__fmul_rn(y0, inv)), "f"(__fmul_rn(y1, inv)));
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+                : "=r"(b1)
+                : "f"(__fmul_rn(y2, inv)), "f"(__fmul_rn(y3, inv)));
+            const uint32_t p16 = b0 | (b1 << 8);
+            const uint32_t peer = __shfl_xor_sync(0xFFFFFFFFu, p16, 1);
+            const uint32_t p32 = p16 | (peer << 16);
+            const uint32_t p32_hi = __shfl_xor_sync(0xFFFFFFFFu, p32, 2);
+            if ((lane & 3u) == 0u) {
+              void* dst = reinterpret_cast<uint2*>(
+                              out_fp4_opt + static_cast<size_t>(r_abs) * 2048u + vh * 64u) +
+                          (lane >> 2);
+              asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
+                           :: "l"(dst), "r"(p32), "r"(p32_hi));
+            }
+            const unsigned int s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 4);
+            const unsigned int s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 8);
+            const unsigned int s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 12);
+            if ((lane & 15u) == 0u) {
+              const unsigned int kb = static_cast<unsigned int>(vh) * 8u + (lane >> 2);
+              const uint32_t sw = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+              void* sdst = out_sf_swz_opt + sf_swz_off(r_abs, kb, kPad);
+              asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(sdst), "r"(sw));
+            }
           }
         }
       }
@@ -1128,16 +1165,46 @@ __device__ __forceinline__ void gdn_dv128_megafused_impl(
       stage_64x128_swz(&sm.vr.Vs[0][0], vg_raw, qkvz_stride, cn, cen, tid);
       asm volatile("cp.async.commit_group;\n" ::);
     }
+    if (ckpt_h_opt != nullptr && cs + static_cast<unsigned int>(CH) == ckpt_len) {
+      if constexpr (H_BF16) {
+        bf16* Hc = static_cast<bf16*>(ckpt_h_opt) + static_cast<size_t>(vh) * KD * VD;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            Hc[(16 * wk + erow(e, grp)) * VD + 64 * wv + nt * 8 + ecol(e, q)] =
+                __float2bfloat16_rn(S[nt][e]);
+          }
+        }
+      } else {
+        float* Hc = static_cast<float*>(ckpt_h_opt) + static_cast<size_t>(vh) * KD * VD;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            Hc[(16 * wk + erow(e, grp)) * VD + 64 * wv + nt * 8 + ecol(e, q)] = S[nt][e];
+          }
+        }
+      }
+    }
     stage_state_hi_x2(S, &sm.u.st.Sbuf[0][0], wk, wv, grp, q);
   }
 
   if (fuse_fp4 && m_pad > seq_len) {
-    constexpr unsigned int kPad = 256u;
     const unsigned int pad_rows = m_pad - seq_len;
-    for (unsigned int i = tid; i < pad_rows * 2u; i += 512u) {
-      const unsigned int r_abs = seq_len + (i >> 1);
-      const unsigned int kb = static_cast<unsigned int>(vh) * 8u + (i & 1u) * 4u;
-      *reinterpret_cast<uint32_t*>(out_sf_swz_opt + sf_swz_off(r_abs, kb, kPad)) = 0u;
+    if constexpr (OUT_MX8) {
+      for (unsigned int i = tid; i < pad_rows; i += 512u) {
+        const unsigned int r_abs = seq_len + i;
+        *reinterpret_cast<uint32_t*>(
+            out_sf_swz_opt + sf_swz_off(r_abs, static_cast<unsigned int>(vh) * 4u, 128u)) = 0u;
+      }
+    } else {
+      constexpr unsigned int kPad = 256u;
+      for (unsigned int i = tid; i < pad_rows * 2u; i += 512u) {
+        const unsigned int r_abs = seq_len + (i >> 1);
+        const unsigned int kb = static_cast<unsigned int>(vh) * 8u + (i & 1u) * 4u;
+        *reinterpret_cast<uint32_t*>(out_sf_swz_opt + sf_swz_off(r_abs, kb, kPad)) = 0u;
+      }
     }
   }
 
@@ -2273,53 +2340,68 @@ gdn_chunk_tc_dv128_megafused_bf16h_hm_i8(
   const __nv_bfloat16* __restrict__ norm_w, __nv_bfloat16* __restrict__ out_bf16_opt, \
   uint8_t* __restrict__ out_fp4_opt, uint8_t* __restrict__ out_sf_swz_opt, unsigned int seq_len, \
   unsigned int m_pad, unsigned int num_k_heads, unsigned int num_v_heads, \
-  unsigned int qkvz_stride, unsigned int gb_stride, float norm_eps, float inv_g_a
+  unsigned int qkvz_stride, unsigned int gb_stride, float norm_eps, float inv_g_a, \
+  void* __restrict__ ckpt_h_opt, unsigned int ckpt_len
 
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_bf16h(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<true, true, 0, false>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<true, true, 0, true>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
-      out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, 128u, gb_stride, norm_eps, inv_g_a);
+      out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, 128u, gb_stride, norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_f32h(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<false, true, 0>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_bf16h_uc(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<true, true, 1>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_f32h_uc(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<false, true, 1>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_bf16h_fast(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<true, true, 2>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
 }
 extern "C" __global__ void __launch_bounds__(512, 1)
 gdn_chunk_tc_dv128_megafused_f32h_fast(GDN_DV128_ARGS) {
   gdn_dv128::gdn_dv128_megafused_impl<false, true, 2>(
       h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
       out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
-      inv_g_a);
+      inv_g_a, ckpt_h_opt, ckpt_len);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+gdn_chunk_tc_dv128_megafused_bf16h_mx8(GDN_DV128_ARGS) {
+  gdn_dv128::gdn_dv128_megafused_impl<true, true, 0, false, true>(
+      h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
+      out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, qkvz_stride, gb_stride, norm_eps,
+      inv_g_a, ckpt_h_opt, ckpt_len);
+}
+extern "C" __global__ void __launch_bounds__(512, 1)
+gdn_chunk_tc_dv128_megafused_bf16h_hm_bf16_mx8(GDN_DV128_ARGS) {
+  gdn_dv128::gdn_dv128_megafused_impl<true, true, 0, true, true>(
+      h_state_void, conv_state, qkvz_in, conv_w, gate, beta, norm_w, out_bf16_opt, out_fp4_opt,
+      out_sf_swz_opt, seq_len, m_pad, num_k_heads, num_v_heads, 128u, gb_stride, norm_eps, inv_g_a, ckpt_h_opt, ckpt_len);
 }

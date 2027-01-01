@@ -35,6 +35,12 @@ void ensure_smq2_smem_attrs() {
     cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_fp4,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(Fa2W16OptSmem)));
+    cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_mx8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Fa2W16OptSmem)));
+    cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_mx8_q8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Fa2W16OptSmem)));
     cudaFuncSetAttribute(minicpmo_prefill_attn_fp8_16tok_w16_fp4_q8,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(Fa2W16OptSmem)));
@@ -405,7 +411,7 @@ void launch_attn_prefill_fp8_tc(
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, bool force_dense, void* stream,
     std::uint32_t gate_tok_stride, std::uint32_t gate_head_stride,
-    const std::uint8_t* q_fp8_opt, const float* q_sc_opt) {
+    const std::uint8_t* q_fp8_opt, const float* q_sc_opt, bool out_is_mx8) {
   if (num_tokens == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total = start_pos + num_tokens;
@@ -514,14 +520,14 @@ void launch_attn_prefill_fp8_tc(
       }
     } else if (use_w16) {
       if (fuse_fp4 && has_q8) {
-        launch_pdl(minicpmo_prefill_attn_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
+        launch_pdl(out_is_mx8 ? minicpmo_prefill_attn_fp8_16tok_w16_mx8_q8 : minicpmo_prefill_attn_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
                    dim3(256u, 1u, 1u), sizeof(Fa2W16OptSmem), s, q_fp8_opt, q_sc_opt,
                    fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
                    static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
                    num_tokens, m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks,
                    eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
       } else if (fuse_fp4) {
-        launch_pdl(minicpmo_prefill_attn_fp8_16tok_w16_fp4, dim3((m_pad + 15u) / 16u, nkv, 1u),
+        launch_pdl(out_is_mx8 ? minicpmo_prefill_attn_fp8_16tok_w16_mx8 : minicpmo_prefill_attn_fp8_16tok_w16_fp4, dim3((m_pad + 15u) / 16u, nkv, 1u),
                    dim3(256u, 1u, 1u), sizeof(Fa2W16OptSmem), s,
                    static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
                    fp8_view.k_scale, fp8_view.v_scale,

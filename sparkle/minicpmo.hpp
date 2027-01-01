@@ -356,6 +356,7 @@ class MiniCpmoEngine {
   [[nodiscard]] bool vision_loaded() const noexcept { return vision_.loaded(); }
   [[nodiscard]] bool tts_loaded() const noexcept { return tts_.loaded(); }
   [[nodiscard]] bool fp8_lm_head() const noexcept { return cfg_.lm_head_is_fp8; }
+  [[nodiscard]] bool prefill_mxfp8() const noexcept { return prefill_mxfp8_; }
   [[nodiscard]] bool cuda_graphs_enabled() const noexcept { return allow_cuda_graphs_; }
   [[nodiscard]] const char* attention_mode() const noexcept {
     if (use_bf16_attn_) return "bf16";
@@ -513,6 +514,7 @@ class MiniCpmoEngine {
   const void* lm_head_w_{nullptr};
   const float* lm_head_row_scales_{nullptr};
   std::vector<LayerWeights> layers_;
+  bool prefill_mxfp8_{false};
 
 #if GLITTER_HAS_CUDA
   void* d_aux_slab_{nullptr};       // Swizzled NVFP4 scales + MoE ptr tables + Q2 LM head
