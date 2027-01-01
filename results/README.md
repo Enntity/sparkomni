@@ -6,6 +6,50 @@ All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
 `minicpmo_bench` and `sparkomni-server` against `openbmb/MiniCPM-o-5_5`
 (`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
+## 2027-01-01 (`v0.4.3`) — `15/15` Protocol 6 Decode Gates (`234–340 tok/s`), `8/12` Quality, Bit-Exact BF16 NLL (`+0.012 / +0.010`), and `20/24` 2-Hop Needles
+
+Measured on a clean out-of-tree native build of `sparkomni-server v0.4.3` (`cacf30202e0491443114d9ebb54fb2229f566940`) against pinned public `Enntity/glitter` (`20130f11b643034ba276782b011e0fb5aa7759ac`) and published HuggingFace pack `Enntity/MiniCPM-o-5_5-NVFP4-Sparkle` (`b3c87b755764201af0e14510ec8c7854f6a66a8a`, `minicpmo-5.5.glit` `22.82 GiB` / `2,441` tensors, 20/20 SHA-256 checks passed, 0 compiler warnings, zero environment overrides) on one idle NVIDIA DGX Spark (`GB10`, driver `580.196.07`, `sparkgov 0.1.3 balanced`, dynamic clocks):
+
+`Loaded in 7.605 s (weights 22.82 GiB, KV 15.05 GiB across 8 banks, scratch 2403.1 MiB, Prefill=MXFP8, Attn=Dense-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON)`
+
+### Key Changes Verified in `v0.4.3`
+
+1. **Raised `reasoning_effort` thinking safety budgets + `chat_template_kwargs.reasoning_effort` support:**
+   `v0.4.2` capped `reasoning_effort=low` at `1,024` thinking tokens, which cut off MiniCPM-o 5.5's natural reasoning on long prose (`~1,600–3,600` tokens) and structured JSON (`~750–1,600` tokens), causing two missed Protocol 6 decode gates (`prose` #2 empty visible reply, `structured` #4 truncated mid-JSON). `v0.4.3` raises the safety caps to `4,096` for `low` (capped at `3/4` of `max_tokens` when `max_tokens >= 1024`), `8,192` for `medium`, `16,384` for `high`, and unlimited for `xhigh` (`none`/`minimal`/`off` disable thinking; explicit `thinking_token_budget` still overrides).
+2. **Post-forced-`</think>` non-empty visible-token guard:**
+   When a runaway greedy thinking loop hits `thinking_token_budget` and `</think>` is force-injected, `MiniCpmoEngine` now suppresses stop tokens (`<|im_end|>`, `<|endoftext|>`) until at least one non-whitespace visible token is emitted. On the Protocol 6 run this recovered a looping `code` sample (`5,319` total tokens -> valid Go package + tests) and lifted decode gates from `13/15` (`v0.4.2`) to **`15/15`**, while lifting RigMark Quality from `7/12` to **`8/12`** (`go-worker-pool` now passes).
+
+### Protocol 6 SparkModelBench Summary (`minicpm-o-55-sparkomni-043-tp1`, `effort=low`, `n=1` session)
+
+#### 1. Real-World Decode (`decode5`, DSpark-15, Default Dense FP8, `15/15` Gates)
+
+| Lane (5 runs each) | `v0.4.2` Median | **`v0.4.3` Median** | Median Time-to-Last | Output Tokens (5 runs) | Gates |
+|---|---:|---:|---:|---|---:|
+| `code` | `231.22 tok/s` | **`234.08 tok/s`** | `8.68 s` | `[2079, 2755, 1592, 5319, 1627]` | **5 / 5** |
+| `prose` | `206.44 tok/s` | **`260.93 tok/s`** | `17.49 s` | `[4871, 4447, 4290, 4321, 4364]` | **5 / 5** |
+| `structured` | `307.62 tok/s` | **`340.06 tok/s`** | `3.58 s` | `[1194, 1085, 1114, 1009, 2259]` | **5 / 5** |
+
+#### 2. Exact-Depth Dense FP8 + MXFP8 Prefill & Warm Replay (`8K–131K` Protocol 6 + `262K` supplement, medians of 3 pairs on same server)
+
+| Depth (tokens) | Cold Cached | Cold End-to-End | Cold Wall | Warm Cached | Warm Replay Wall |
+|---:|---:|---:|---:|---:|---:|
+| `8,192` | `0` | **`16,980.6 tok/s`** | `0.482 s` | `8,191` | **`12.0 ms`** (`687K tok/s`) |
+| `32,768` | `0` | **`14,475.5 tok/s`** | `2.264 s` | `32,767` | **`15.2 ms`** (`2.15M tok/s`) |
+| `65,536` | `0` | **`11,206.1 tok/s`** | `5.848 s` | `65,535` | **`19.1 ms`** (`3.43M tok/s`) |
+| `131,072` | `0` | **`7,821.5 tok/s`** | `16.758 s` | `131,071` | **`26.3 ms`** (`4.98M tok/s`) |
+| `262,080` *(3-pair supplement)* | `0` | **`4,838.7 tok/s`** | `54.164 s` | `262,079` | **`60.6 ms`** (`4.33M tok/s`) |
+
+#### 3. Fidelity, Needles, C4, Concurrency, Quality & Capabilities (`v0.4.3`)
+
+- **Teacher-Forced Prompt NLL (`echo`, `skip_tokens=32`, `55,671` tokens):** `0` non-finite in `16.10 s`, bit-exact to `v0.4.2`: `short` **`1.68805`** (PPL `5.41`, **`+0.01212`** vs BF16 ref `1.67592`), `long_32k` **`0.82852`** (PPL `2.29`, **`+0.01004`** vs BF16 ref `0.81848`), overall **`1.20223`** (PPL `3.33`).
+- **Protocol 6 Decode Fidelity (`visible-v2`):** **`8/8`** usable serial pairs and **`8/8`** usable four-client pairs with full top-5 token logprobs and bytes (`0` errors).
+- **Two-Hop Needles (`16K–128K`, `effort=low`):** **`20 / 24` (`83.33%`)** in `144.39 s` (`16K`: `6/6` in `12.13 s`; `32K`: `6/6` in `18.12 s`; `64K`: `5/6` in `37.90 s`; `128K`: **`3/6`** in `76.24 s`).
+- **RigMark Quality (`12` agentic tasks):** **`8 / 12` passed**, **`12 / 12` finished cleanly** in `154.6 s` (`python-expiry`, `go-worker-pool`, `go-transfer-ledger`, `stock-transfer`, `payment-recovery`, `ticket-routing`, `evidence-revisions`, `long-context-retrieval`).
+- **Staggered C4 (`4 × ~18K`, 400 tokens, `ignore_eos=true`):** `3/3` measured rounds complete, median wall **`13.15 s`**, max visible gap **`0.33 s`**.
+- **RigMark Concurrency (`256` tokens, median of 3 rounds):** `c1` `187.60` (`197.84` stream), `c2` `171.47` (`90.16`), `c4` `238.03` (`62.83`), `c8` **`314.02 tok/s`** aggregate (`42.80` stream, `0.43 s` TTFT). Steady-state `B = 8` (`8 × 200` tokens, `ignore_eos=true`): **`340.3 tok/s`** aggregate (`4.702 s`).
+- **Capabilities (`MiniCPM-o-5.5` inline probes):** **`6 / 6` passed** (`text`, `chat`, `tools`, `reasoning`, `context` at `262,143` tokens, `vision`); `audio` and `video` require external evidence.
+- **Smoke Check:** `install/smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`, `B=4` `219.7 tok/s`, Bank-0 duplex pin `409`, duplex step & lock-free barge-in).
+
 ## 2027-01-01 (`v0.4.2`) — Native SM121 MXFP8 Dense+Shared Prefill, BF16-Verified Fidelity (`+0.012 / +0.010` NLL), `20/24` 2-Hop Needles, and Inline GDN Checkpointing
 
 Measured on a clean out-of-tree native build of `sparkomni-server v0.4.2` (`e5245ffc5a241bfab0915cd5698d716243ff5865`) against pinned public `Enntity/glitter` (`20130f11b643034ba276782b011e0fb5aa7759ac`) and published HuggingFace pack `Enntity/MiniCPM-o-5_5-NVFP4-Sparkle` (`b3c87b755764201af0e14510ec8c7854f6a66a8a`, `minicpmo-5.5.glit` `22.82 GiB` / `2,441` tensors, 20/20 SHA-256 checks passed, 0 compiler warnings, zero environment overrides):

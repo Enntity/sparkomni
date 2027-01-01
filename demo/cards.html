@@ -143,14 +143,14 @@ const root = document.getElementById("root");
 
 const CARDS = {
   intro: `
-    <div class="kicker"><i></i>Glitter Model Drop #02 · v0.4.2 · Apache-2.0</div>
+    <div class="kicker"><i></i>Glitter Model Drop #02 · v0.4.3 · Apache-2.0</div>
     <h1>SparkOmni</h1>
     <div class="sub">Full-duplex omni-to-omni MiniCPM-o 5.5 (35B-A3B MoE) built natively in C++20 &amp; SM121 CUDA — MXFP8 dense+shared prefill, Exact Dense FP8 262K attention, lossless DSpark-15, and 24 kHz voice on one DGX Spark.</div>
     <div class="stats">
-      <div class="stat c"><div class="num">17.3K</div><div class="lbl">tok/s Prefill</div><div class="desc">MXFP8 + Dense FP8: 15.0K @ 32K · 12–60 ms replay</div></div>
-      <div class="stat v"><div class="num">231</div><div class="lbl">tok/s Code Decode</div><div class="desc">DSpark-15: 206 prose · 308 JSON · 333 B=8</div></div>
+      <div class="stat c"><div class="num">17.0K</div><div class="lbl">tok/s Prefill</div><div class="desc">MXFP8 + Dense FP8: 14.5K @ 32K · 12–61 ms replay</div></div>
+      <div class="stat v"><div class="num">261</div><div class="lbl">tok/s Prose Decode</div><div class="desc">DSpark-15 (15/15 gates): 234 code · 340 JSON · 340 B=8</div></div>
       <div class="stat g"><div class="num">23× RT</div><div class="lbl">24 kHz Voice Out</div><div class="desc">Full-duplex 1 Hz TDM + 25 Hz acoustic LM + Token2Wav</div></div>
-      <div class="stat a"><div class="num">20 / 24</div><div class="lbl">2-Hop Needles</div><div class="desc">+0.012 / +0.010 BF16 NLL · 32/32 ref answers</div></div>
+      <div class="stat a"><div class="num">20 / 24</div><div class="lbl">2-Hop Needles</div><div class="desc">+0.012 / +0.010 BF16 NLL · 8/12 quality · 32/32 ref</div></div>
     </div>
   `,
   "act-duplex": `
@@ -167,7 +167,7 @@ const CARDS = {
   "act-vision": `
     <div class="kicker"><i></i>Act II · HD Vision, Speech &amp; DSpark-15</div>
     <h2>Native Multimodal + Speculative Speed</h2>
-    <div class="sub">Dynamic HD slicing reads tiny road signs at a glance, Whisper-24L decodes speech natively, and aligned DSpark-15 + Dual-SAM Copy Drafter reaches 231 tok/s code and 308 tok/s structured JSON.</div>
+    <div class="sub">Dynamic HD slicing reads tiny road signs at a glance, Whisper-24L decodes speech natively, and aligned DSpark-15 + Dual-SAM Copy Drafter reaches 234 tok/s code, 261 tok/s prose, and 340 tok/s structured JSON.</div>
     <div class="pills">
       <span class="pill">SM121 MXFP8 Prefill + NVFP4 Decode</span>
       <span class="pill">Exact Rowwise FP8 LM Head</span>
@@ -179,35 +179,35 @@ const CARDS = {
     <h2>Exact Dense FP8 @ 262K. Zero Pruning.</h2>
     <div class="sub">Native SM121 MXFP8 dense+shared prefill paired with 100% Exact Dense FP8 FlashAttention-2 and inline mid-chunk GDN prefix checkpointing delivers BF16-grade accuracy across 262,144 tokens.</div>
     <div class="pills">
-      <span class="pill">Prefill: 17.3K @ 8K · 15.0K @ 32K · 4.9K @ 262K</span>
-      <span class="pill">Warm Exact Replay: 12–60 ms (8K–262K)</span>
+      <span class="pill">Prefill: 17.0K @ 8K · 14.5K @ 32K · 4.8K @ 262K</span>
+      <span class="pill">Warm Exact Replay: 12–61 ms (8K–262K)</span>
       <span class="pill">20/24 2-Hop Needles · +0.012 / +0.010 BF16 NLL</span>
     </div>
   `,
   benchmarks: `
-    <div class="kicker"><i></i>SparkOmni v0.4.2 · Protocol 6 Verified on One NVIDIA DGX Spark (GB10 · SM121)</div>
+    <div class="kicker"><i></i>SparkOmni v0.4.3 · Protocol 6 Verified on One NVIDIA DGX Spark (GB10 · SM121)</div>
     <h2>262K Dense FP8 · MXFP8 · DSpark-15</h2>
     <div class="chart-wrap">
       <div class="chart-card">
-        <div class="chart-title"><h3>Dense FP8 + MXFP8 Prefill</h3><span>12–60 ms Replay</span></div>
-        <div class="bar-row"><span class="ctx">8K</span><div class="bar-track"><div class="bar-fill pf" style="width:100%"></div></div><span class="bar-val">17,267 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill pf" style="width:87%"></div></div><span class="bar-val">14,966 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill pf" style="width:67%"></div></div><span class="bar-val">11,500 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill pf" style="width:46%"></div></div><span class="bar-val">7,898 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill pf" style="width:28%"></div></div><span class="bar-val">4,919 tok/s</span></div>
+        <div class="chart-title"><h3>Dense FP8 + MXFP8 Prefill</h3><span>12–61 ms Replay</span></div>
+        <div class="bar-row"><span class="ctx">8K</span><div class="bar-track"><div class="bar-fill pf" style="width:100%"></div></div><span class="bar-val">16,981 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">32K</span><div class="bar-track"><div class="bar-fill pf" style="width:85%"></div></div><span class="bar-val">14,475 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">64K</span><div class="bar-track"><div class="bar-fill pf" style="width:66%"></div></div><span class="bar-val">11,206 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">131K</span><div class="bar-track"><div class="bar-fill pf" style="width:46%"></div></div><span class="bar-val">7,822 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">262K</span><div class="bar-track"><div class="bar-fill pf" style="width:28%"></div></div><span class="bar-val">4,839 tok/s</span></div>
       </div>
       <div class="chart-card">
-        <div class="chart-title"><h3>Decode &amp; Concurrency</h3><span>+0.012 / +0.010 NLL</span></div>
+        <div class="chart-title"><h3>Decode &amp; Concurrency (15/15)</h3><span>+0.012 / +0.010 NLL</span></div>
         <div class="bar-row"><span class="ctx">B=16</span><div class="bar-track"><div class="bar-fill dec" style="width:100%"></div></div><span class="bar-val">388.0 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">B=8</span><div class="bar-track"><div class="bar-fill dec" style="width:86%"></div></div><span class="bar-val">332.6 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">JSON</span><div class="bar-track"><div class="bar-fill dec" style="width:79%"></div></div><span class="bar-val">307.6 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">Code</span><div class="bar-track"><div class="bar-fill dec" style="width:60%"></div></div><span class="bar-val">231.2 tok/s</span></div>
-        <div class="bar-row"><span class="ctx">Prose</span><div class="bar-track"><div class="bar-fill dec" style="width:53%"></div></div><span class="bar-val">206.4 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">B=8</span><div class="bar-track"><div class="bar-fill dec" style="width:88%"></div></div><span class="bar-val">340.3 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">JSON</span><div class="bar-track"><div class="bar-fill dec" style="width:88%"></div></div><span class="bar-val">340.1 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">Prose</span><div class="bar-track"><div class="bar-fill dec" style="width:67%"></div></div><span class="bar-val">260.9 tok/s</span></div>
+        <div class="bar-row"><span class="ctx">Code</span><div class="bar-track"><div class="bar-fill dec" style="width:60%"></div></div><span class="bar-val">234.1 tok/s</span></div>
       </div>
     </div>
   `,
   outro: `
-    <div class="kicker"><i></i>SparkOmni v0.4.2 · Powered by Glitter</div>
+    <div class="kicker"><i></i>SparkOmni v0.4.3 · Powered by Glitter</div>
     <h1>Full-Duplex 256K Omni.<br>One Desktop Box.</h1>
     <div class="sub">Zero TensorRT. Zero CUTLASS. Zero Python in the hot path.<br>Pure C++20 &amp; SM121 CUDA — plus Live Studio UI, CLI &amp; 24 kHz Voice out of the box.</div>
     <div class="pills">
