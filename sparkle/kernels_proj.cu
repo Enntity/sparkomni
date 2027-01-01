@@ -1427,7 +1427,9 @@ __global__ void __launch_bounds__(256) topk_fast_sort_kernel(
   }
 
   if (tid < k) {
-    out[static_cast<std::size_t>(row) * k + tid] = s_arr[tid];
+    TopKEntry e = s_arr[tid];
+    if (tid == 0u && e.idx == 0xFFFFFFFFu) e = TopKEntry{0.0f, 0u};
+    out[static_cast<std::size_t>(row) * k + tid] = e;
   }
 }
 
@@ -1487,7 +1489,9 @@ __global__ void __launch_bounds__(256) lm_head_q2_cand_topk_kernel(
   }
 
   if (tid < k) {
-    out[static_cast<std::size_t>(row) * k + tid] = s_arr[tid];
+    TopKEntry e = s_arr[tid];
+    if (tid == 0u && e.idx == 0xFFFFFFFFu) e = TopKEntry{0.0f, 0u};
+    out[static_cast<std::size_t>(row) * k + tid] = e;
   }
 }
 
@@ -1819,14 +1823,20 @@ bool launch_cublaslt_mxfp8_gemm(const std::uint8_t* act_q, const std::uint8_t* a
   const bool ok = cublasLtMatmul(ctx.handle, pl.desc, &alpha, w_q, pl.la, act_q, pl.lb, &beta,
                                  out_bf16, pl.ld, out_bf16, pl.ld, &pl.algo, ctx.ws,
                                  kCublasLtWsBytes, s) == CUBLAS_STATUS_SUCCESS;
-  {
+  if (ok) {
     std::lock_guard<std::mutex> lk(ctx.mu);
     bool dup = false;
     for (const auto& existing : ctx.plans) {
       if (existing.key == pkey) { dup = true; break; }
     }
-    if (!dup) ctx.plans.push_back(pl);
-    else destroy_pl();
+    if (!dup) {
+      if (ctx.plans.size() >= 256u) ctx.clear_plans();
+      ctx.plans.push_back(pl);
+    } else {
+      destroy_pl();
+    }
+  } else {
+    destroy_pl();
   }
   return ok;
 }

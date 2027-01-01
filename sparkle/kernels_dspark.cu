@@ -1407,7 +1407,8 @@ __global__ void __launch_bounds__(256, 1) dspark_markov_hot_fp8_allrows_kernel(
 
     // Wave D5-A2: All 8 warps evaluate Top-8 base-logit candidates in parallel (1 coalesced 256B
     // FP8 load per warp -> ~0.4 us!) so `best_score_bits` starts at the exact true max on >95% of rows!
-    const std::uint32_t cand_v = __ldcg(&sc->base_top8[r][warp]);
+    const std::uint32_t raw_cand = __ldcg(&sc->base_top8[r][warp]);
+    const std::uint32_t cand_v = (raw_cand < logit_cols) ? raw_cand : 0u;
     float p_dot = 0.0f;
     if (markov_rank == 256u) {
       const uint2 w8 = __ldg(reinterpret_cast<const uint2*>(
@@ -1757,7 +1758,8 @@ __global__ void __launch_bounds__(256, 1) dspark_markov_hot_fp8_allrows_kernel(
           }
         }
         if (lane == 0u) {
-          const std::uint32_t tok = (d_hot_ids != nullptr) ? d_hot_ids[bi] : bi;
+          const std::uint32_t safe_bi = (bi < logit_cols) ? bi : 0u;
+          const std::uint32_t tok = (d_hot_ids != nullptr) ? d_hot_ids[safe_bi] : safe_bi;
           d_draft_toks[r + 1u] = tok;
           s_win_tok = tok;
         }

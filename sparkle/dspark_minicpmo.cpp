@@ -932,6 +932,7 @@ bool MiniCpmoDsparkDrafter::propose(int bank, std::uint32_t anchor_token, std::u
   auto s = static_cast<cudaStream_t>(stream);
   auto* hp = static_cast<DsparkHostPinned*>(h_pinned_);
 
+  if (anchor_token >= vocab_size_) anchor_token = 0u;
   hp->hdr.block_toks[0] = anchor_token;
   hp->hdr.block_pos[0] = position;
   for (std::uint32_t i = 1u; i < kBlockSize; ++i) {

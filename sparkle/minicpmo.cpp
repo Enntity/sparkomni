@@ -1354,7 +1354,7 @@ bool MiniCpmoEngine::prefill_range(
       d_pw = d_pos_w_;
     }
 
-    const bool use_mx8_prefill = (prefill_mxfp8_ && n > 32u);
+    const bool use_mx8_prefill = (prefill_mxfp8_ && gdn_h_bf16_ && n > 32u);
     const bool use_w4a4_dense = (cfg_.dense_is_nvfp4 && n > 32u);
     const bool use_fast_dense = use_w4a4_dense;
     const bool use_w4a4_moe = (n > 64u);
@@ -1587,7 +1587,8 @@ bool MiniCpmoEngine::prefill_range(
       } else {
         // ── Gated Full Attention Layer ──
         const bool use_fp8_fa2 = !use_bf16_attn_ && (pos0 + n > 64u);
-        const bool zero_copy_gate = allow_fa2_w16_gate && use_fp8_fa2 && use_fast_dense && (n >= 64u);
+        const bool zero_copy_gate = allow_fa2_w16_gate && use_fp8_fa2 && use_fast_dense &&
+                                    (n >= 64u) && (!out_mx8 || chunk_force_dense);
         const bool use_qfp8 = allow_attn_qfp8 && zero_copy_gate && (cfg_.attn_head_dim == 256u);
         auto* q_fp8_ptr = use_qfp8 ? static_cast<std::uint8_t*>(d_z_or_q_) : nullptr;
         auto* q_sc_ptr =

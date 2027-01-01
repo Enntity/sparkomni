@@ -482,7 +482,20 @@ void launch_attn_prefill_fp8_tc(
                  blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
                  blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, q_pool, inv_sqrt_d);
       if (use_w16) {
-        if (fuse_fp4 && has_q8) {
+        if (fuse_fp4 && out_is_mx8) {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                     dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s,
+                     static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
+                     fp8_view.k_scale, fp8_view.v_scale,
+                     static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), blk_lists_scratch,
+                     blk_counts_scratch, blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq,
+                     nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d);
+          const std::uint32_t q_dim = nq * head_dim;
+          launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_raw_tmp_bf16,
+                                       num_tokens * q_dim, stream);
+          launch_quant_bf16_to_mxfp8(o_raw_tmp_bf16, o_fp4_opt, o_sf_swz_opt, num_tokens, q_dim,
+                                     stream);
+        } else if (fuse_fp4 && has_q8) {
           launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
                      dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s, q_fp8_opt, q_sc_opt,
                      fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
@@ -509,14 +522,23 @@ void launch_attn_prefill_fp8_tc(
                      nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d);
         }
       } else {
+        const bool smq2_fuse_fp4 = fuse_fp4 && (!out_is_mx8);
         launch_pdl(minicpmo_smq2_prefill_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
                    dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
                    fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
                    static_cast<const __nv_bfloat16*>(gate_bf16),
-                   static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
-                   fuse_fp4 ? o_sf_swz_opt : nullptr, blk_lists_scratch, blk_counts_scratch,
-                   blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq, nkv,
-                   fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d, inv_g_a);
+                   static_cast<__nv_bfloat16*>(o_raw_tmp_bf16),
+                   smq2_fuse_fp4 ? o_fp4_opt : nullptr, smq2_fuse_fp4 ? o_sf_swz_opt : nullptr,
+                   blk_lists_scratch, blk_counts_scratch, blk_mc_weight_scratch, num_tokens, m_pad,
+                   start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d,
+                   inv_g_a);
+        if (fuse_fp4 && out_is_mx8) {
+          const std::uint32_t q_dim = nq * head_dim;
+          launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_raw_tmp_bf16,
+                                       num_tokens * q_dim, stream);
+          launch_quant_bf16_to_mxfp8(o_raw_tmp_bf16, o_fp4_opt, o_sf_swz_opt, num_tokens, q_dim,
+                                     stream);
+        }
       }
     } else if (use_w16) {
       if (fuse_fp4 && has_q8) {
@@ -543,14 +565,23 @@ void launch_attn_prefill_fp8_tc(
       }
     } else {
       // Exact 16-token-tiled SM121 Dense FP8 FlashAttention-2
+      const bool dense16_fuse_fp4 = fuse_fp4 && (!out_is_mx8);
       launch_pdl(minicpmo_prefill_attn_fp8_16tok, dim3((m_pad + 15u) / 16u, nkv, 1u),
                  dim3(256u, 1u, 1u), 0u, s, static_cast<const __nv_bfloat16*>(q_bf16),
                  fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
                  static_cast<const __nv_bfloat16*>(gate_bf16),
-                 static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), fuse_fp4 ? o_fp4_opt : nullptr,
-                 fuse_fp4 ? o_sf_swz_opt : nullptr, nullptr, nullptr, num_tokens, m_pad,
+                 static_cast<__nv_bfloat16*>(o_raw_tmp_bf16),
+                 dense16_fuse_fp4 ? o_fp4_opt : nullptr,
+                 dense16_fuse_fp4 ? o_sf_swz_opt : nullptr, nullptr, nullptr, num_tokens, m_pad,
                  start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d,
                  inv_g_a);
+      if (fuse_fp4 && out_is_mx8) {
+        const std::uint32_t q_dim = nq * head_dim;
+        launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_raw_tmp_bf16,
+                                     num_tokens * q_dim, stream);
+        launch_quant_bf16_to_mxfp8(o_raw_tmp_bf16, o_fp4_opt, o_sf_swz_opt, num_tokens, q_dim,
+                                   stream);
+      }
     }
     if (!fuse_fp4 && o_bf16_opt != nullptr) {
       launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_bf16_opt,
@@ -564,8 +595,15 @@ void launch_attn_prefill_fp8_tc(
                fp8_view.fp8_stride_blks, inv_sqrt_d);
     const std::uint32_t q_dim = nq * head_dim;
     if (o_fp4_opt != nullptr && o_sf_swz_opt != nullptr) {
-      launch_sigmoid_gate_mul_quant_fp4(o_raw_tmp_bf16, gate_bf16, o_fp4_opt, o_sf_swz_opt,
-                                        num_tokens, q_dim, inv_g_a, stream);
+      if (out_is_mx8) {
+        launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_raw_tmp_bf16,
+                                     num_tokens * q_dim, stream);
+        launch_quant_bf16_to_mxfp8(o_raw_tmp_bf16, o_fp4_opt, o_sf_swz_opt, num_tokens, q_dim,
+                                   stream);
+      } else {
+        launch_sigmoid_gate_mul_quant_fp4(o_raw_tmp_bf16, gate_bf16, o_fp4_opt, o_sf_swz_opt,
+                                          num_tokens, q_dim, inv_g_a, stream);
+      }
     } else if (o_bf16_opt != nullptr) {
       launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_bf16_opt, num_tokens * q_dim,
                                    stream);
