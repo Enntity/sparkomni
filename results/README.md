@@ -6,6 +6,50 @@ All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
 `minicpmo_bench` and `sparkomni-server` against `openbmb/MiniCPM-o-5_5`
 (`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
+## 2027-01-01 (`v0.4.4`) — Default `Quest-Hybrid-FP8` Long-Context Prefill (`2.04×` Faster at `262K`, `+0.0121 / +0.0092` Honest BF16 NLL, `15/15` Gates, `32/32` BF16 Answers)
+
+Measured on a clean out-of-tree native build of `sparkomni-server v0.4.4` (`eb0fdaf15d46205055e0f49e1d9c56016b050317`) against pinned public `Enntity/glitter` (`20130f11b643034ba276782b011e0fb5aa7759ac`) and published HuggingFace pack `Enntity/MiniCPM-o-5_5-NVFP4-Sparkle` (`b3c87b755764201af0e14510ec8c7854f6a66a8a`, `minicpmo-5.5.glit` `22.82 GiB` / `2,441` tensors, zero environment overrides) on one idle NVIDIA DGX Spark (`GB10`, driver `580.196.07`, `sparkgov 0.1.3 balanced`, dynamic clocks):
+
+`Loaded in 6621.8 ms (weights 22.82 GiB, KV 15.39 GiB across 8 banks, scratch 2407.1 MiB, Prefill=MXFP8, Attn=Quest-Hybrid-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON)`
+
+### Key Changes Verified in `v0.4.4`
+
+1. **`Quest-Hybrid-FP8` default long-context prefill (`<=16K` 100% Exact Dense FP8; `>16K` L4/L5 Dense FP8 + Quest NVFP4 on the other 8 layers):**
+   Eliminates the quadratic prefill cliff past `32K` without degrading short-context accuracy or decode precision. Prompts up to `16K` execute 100% Exact Dense FP8 FA-2 across all 10 full-attention layers. Past `16K`, retrieval-head layers `L4` and `L5` (transformer layers 19 and 23, default bitmask `0x030`) stay Exact Dense FP8 while the other 8 full-attention layers run per-8-token Quest NVFP4 bounding-box selection (`K_mid + 0.5 * K_rad`, `1,024` blocks = `8,192` exact tokens, `q_pool=1`, `MC_BLKS=0`) + fused MXFP8 W16 FlashAttention-2, followed by an exact `512`-token Exact Dense FP8 tail. Decode and DSpark-15 verify stay 100% Exact Dense FP8.
+2. **Honest `prompt_logprobs` & lean KV slab (`+0.34 GiB` across 8 banks):**
+   Removed the `return_prompt_logprobs` dense-override bypass so prompt scoring runs the identical attention path as generation. Skipped allocating the unused `Q2` decode index and sized Quest bounding-box descriptors to their exact `144 B` per 8-token block (`15.39 GiB` KV across 8 banks vs `15.05 GiB` in `v0.4.3`). `GLITTER_MINICPMO_FORCE_DENSE=1` restores all-layer Dense FP8.
+
+### Protocol 6 SparkModelBench Summary (`minicpm-o-55-sparkomni-044-tp1`, suite `dd1ea53be220`, `effort=low`, `n=1` session)
+
+#### 1. Exact-Depth Prefill & Warm Replay (`8K–131K` Protocol 6 + `262K` 3-pair supplement on same server)
+
+| Depth (tokens) | `v0.4.3` Dense FP8 | **`v0.4.4` Quest-Hybrid-FP8** | Speedup | `v0.4.4` Cold Wall | Warm Cached | `v0.4.4` Warm Replay |
+|---:|---:|---:|---:|---:|---:|---:|
+| `8,192` | `16,980.6 tok/s` | **`16,963.5 tok/s`** | `1.00×` | `0.483 s` | `8,191` | **`12.0 ms`** (`685K tok/s`) |
+| `32,768` | `14,475.5 tok/s` | **`15,437.9 tok/s`** | **`1.07×`** | `2.123 s` | `32,767` | **`14.9 ms`** (`2.20M tok/s`) |
+| `65,536` | `11,206.1 tok/s` | **`14,221.4 tok/s`** | **`1.27×`** | `4.608 s` | `65,535` | **`19.4 ms`** (`3.38M tok/s`) |
+| `131,072` | `7,821.5 tok/s` | **`12,196.7 tok/s`** | **`1.56×`** | `10.746 s` | `131,071` | **`30.1 ms`** (`4.35M tok/s`) |
+| `262,080` *(3-pair supp.)* | `4,838.7 tok/s` (`54.16 s`) | **`9,871.1 tok/s`** | **`2.04×`** | **`26.550 s`** | `262,079` | **`60.2 ms`** (`4.35M tok/s`) |
+
+#### 2. Real-World Decode (`decode5`, DSpark-15, Exact Dense FP8 Decode, `15/15` Gates)
+
+| Lane (5 runs each) | `v0.4.3` Median | **`v0.4.4` Median** | Median Time-to-Last | Output Tokens (5 runs) | Gates |
+|---|---:|---:|---:|---|---:|
+| `code` | `234.08 tok/s` | **`228.43 tok/s`** | `6.76 s` | `[1264, 1655, 1588, 1374, 2658]` | **5 / 5** |
+| `prose` | `260.93 tok/s` | **`250.88 tok/s`** | `17.13 s` | `[3957, 2620, 4335, 4187, 4529]` | **5 / 5** |
+| `structured` | `340.06 tok/s` | **`339.07 tok/s`** | `5.46 s` | `[1192, 2093, 1010, 1886, 1749]` | **5 / 5** |
+
+#### 3. Fidelity, Needles, C4, Concurrency, Quality, Capabilities & Answer Parity (`v0.4.4`)
+
+- **Honest Teacher-Forced Prompt NLL (`echo`, `skip_tokens=32`, `55,671` tokens, identical Quest-Hybrid-FP8 prefill):** `0` non-finite in `16.00 s`: `short` **`1.68678`** (PPL `5.40`, **`+0.0121`** vs official 3-start BF16 ref `1.6747`), `long_32k` **`0.82768`** (PPL `2.29`, **`+0.0092`** vs official 3-start BF16 ref `0.8185`, lower NLL than `v0.4.3`'s `0.82852`), overall **`1.20121`** (PPL `3.32`).
+- **Protocol 6 Shared Answer Bank (`answers-v3`):** **`32/32`** exact matches to the official 3-start BF16 reference (`16/16` serial + `16/16` 4-client overlap; `8/8 + 8/8` visible pairs, `0` errors).
+- **Two-Hop Needles (`16K–128K`, `effort=low`):** **`18 / 24` (`75.00%`)** in `143.45 s` (`16K`: `6/6` in `12.91 s`; `32K`: `6/6` in `16.71 s`; `64K`: `4/6` in `29.25 s`; `128K`: `2/6` in `84.58 s`). Compared to `v0.4.3` all-layer Dense FP8 (`20/24`), this trades 2 needles past `64K` for a `2.04×` speedup at `262K`; `GLITTER_MINICPMO_FORCE_DENSE=1` restores `20/24`.
+- **RigMark Quality (`12` agentic tasks):** **`8 / 12` passed**, **`12 / 12` finished cleanly** in `183.5 s` (`python-expiry`, `go-worker-pool`, `go-transfer-ledger`, `stock-transfer`, `payment-recovery`, `ticket-routing`, `evidence-revisions`, `long-context-retrieval`).
+- **Staggered C4 (`4 × ~18K`, 400 tokens, `ignore_eos=true`):** `3/3` measured rounds complete, median wall **`13.40 s`**, max visible gap **`0.33 s`**.
+- **RigMark Concurrency (`256` tokens, median of 3 rounds):** `c1` `188.58` (`199.11` stream), `c2` `170.45` (`89.87`), `c4` `238.87` (`62.83`), `c8` **`316.16 tok/s`** aggregate (`43.05` stream, `0.43 s` TTFT).
+- **Capabilities (`MiniCPM-o-5.5` inline probes):** **`6 / 6` passed** (`text`, `chat`, `tools`, `reasoning`, `context` at `262,143` tokens, `vision`); `audio` and `video` require external evidence.
+- **Smoke Check:** `install/smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`, `B=4` `215.3 tok/s`, Bank-0 duplex pin `409`, duplex step & lock-free barge-in).
+
 ## 2027-01-01 (`v0.4.3`) — `15/15` Protocol 6 Decode Gates (`234–340 tok/s`), `8/12` Quality, Bit-Exact BF16 NLL (`+0.012 / +0.010`), and `20/24` 2-Hop Needles
 
 Measured on a clean out-of-tree native build of `sparkomni-server v0.4.3` (`cacf30202e0491443114d9ebb54fb2229f566940`) against pinned public `Enntity/glitter` (`20130f11b643034ba276782b011e0fb5aa7759ac`) and published HuggingFace pack `Enntity/MiniCPM-o-5_5-NVFP4-Sparkle` (`b3c87b755764201af0e14510ec8c7854f6a66a8a`, `minicpmo-5.5.glit` `22.82 GiB` / `2,441` tensors, 20/20 SHA-256 checks passed, 0 compiler warnings, zero environment overrides) on one idle NVIDIA DGX Spark (`GB10`, driver `580.196.07`, `sparkgov 0.1.3 balanced`, dynamic clocks):

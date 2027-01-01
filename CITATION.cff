@@ -5,6 +5,6 @@ authors:
   - name: "Enntity Labs"
 repository-code: "https://github.com/Enntity/sparkomni"
 license: Apache-2.0
-version: "0.4.3"
+version: "0.4.4"
 date-released: "2027-01-01"
 keywords: [full-duplex, multimodal, speech-to-speech, NVFP4, DGX Spark, GB10, Glitter, MiniCPM-o]
