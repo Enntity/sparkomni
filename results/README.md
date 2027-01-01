@@ -6,6 +6,55 @@ All numbers measured natively on 1× NVIDIA DGX Spark (GB10 / SM121, 128 GB UMA,
 `minicpmo_bench` and `sparkomni-server` against `openbmb/MiniCPM-o-5_5`
 (`35B-A3B` MoE, `NVFP4` packed `.glit` + official `DSpark-15`).
 
+## 2027-01-01 (`v0.4.2`) — Native SM121 MXFP8 Dense+Shared Prefill, BF16-Verified Fidelity (`+0.012 / +0.010` NLL), `20/24` 2-Hop Needles, and Inline GDN Checkpointing
+
+Measured on a clean out-of-tree native build of `sparkomni-server v0.4.2` (`e5245ffc5a241bfab0915cd5698d716243ff5865`) against pinned public `Enntity/glitter` (`20130f11b643034ba276782b011e0fb5aa7759ac`) and published HuggingFace pack `Enntity/MiniCPM-o-5_5-NVFP4-Sparkle` (`b3c87b755764201af0e14510ec8c7854f6a66a8a`, `minicpmo-5.5.glit` `22.82 GiB` / `2,441` tensors, 20/20 SHA-256 checks passed, 0 compiler warnings, zero environment overrides):
+
+`Loaded in 3791.1 ms (weights 22.82 GiB, KV 15.05 GiB across 8 banks, scratch 2403.1 MiB, Prefill=MXFP8, Attn=Dense-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON)`
+
+### Key Changes Verified in `v0.4.2`
+
+1. **Native SM121 MXFP8 dense+shared prefill (`+0.0121` short / `+0.0100` 32K drift vs BF16, down from `+0.0354` / `+0.0320`):**
+   Added native `cuBLASLt` MXFP8 (`E4M3FN`, block-32 `UE8M0` scales, `+1.35 GiB`) for all 40 layers' dense recurrent/attention and shared-expert prefill projections (`n > 32`) paired with NVFP4 decode weights (`n <= 32`) and `inv_g=32` W4A4 routed experts, keeping the stock rowwise FP8 LM head and FP8 router unchanged. Both prompt NLL scoring and ordinary generation execute the exact same MXFP8 prefill path. Eliminated all `n < 64` / `SMQ2` attention-to-MXFP8 format mismatches and hardened TopK/DSpark token bounds.
+2. **Inline mid-chunk `near_end` GDN prefix checkpointing (`~0.12 ms` vs `~65–72 ms` tail-split):**
+   Saves exact GDN recurrent state and conv1d tail at `near_end` directly inside the GDN prefill kernel without splitting the prefill chunk or launching a second MoE pass, keeping exact warm replay at `11–60 ms` across `8K–262K` and edited-prefix reuse (`32,512/32,768` cached) at `97 ms` vs `2.18 s` cold.
+3. **Long-context two-hop retrieval jumped to `20/24` (`83.33%`), with `3/6` at `128K`:**
+   On Protocol 6 SparkModelBench (`effort=low`, `n=1` session), MXFP8 dense+shared prefill lifted two-hop needle accuracy from `18/24` (`75.0%`) in `v0.4.1` to `20/24` (`83.33%`) — including `3/6` at `128K` (`144,561` median prompt tokens, up from `1/6`) — while cutting needles wall time from `157.3 s` to `135.8 s`.
+
+### Protocol 6 SparkModelBench Summary (`minicpm-o-55-sparkomni-042-tp1`, `effort=low`, `n=1` session)
+
+#### 1. Real-World Decode (`decode5`, DSpark-15, Default Dense FP8)
+
+| Lane (5 runs each) | `v0.4.1` Median | **`v0.4.2` Median** | Median Time-to-Last | Output Tokens (5 runs) | Gates |
+|---|---:|---:|---:|---|---:|
+| `code` | `239.35 tok/s` | **`231.22 tok/s`** | `6.61 s` | `[1468, 1783, 1965, 1181, 1434]` | **5 / 5** |
+| `prose` | `216.07 tok/s` | **`206.44 tok/s`** | `11.76 s` | `[2560, 1026, 2072, 3637, 1989]` | **4 / 5** |
+| `structured` | `356.38 tok/s` | **`307.62 tok/s`** | `4.69 s` | `[1234, 992, 1823, 1368, 1629]` | **4 / 5** |
+
+#### 2. Exact-Depth Dense FP8 + MXFP8 Prefill & Warm Replay (`8K–131K` Protocol 6 medians of 3 pairs; `262K` single-pair supplement on same server)
+
+| Depth (tokens) | Cold Cached | Cold End-to-End | Cold Wall | Warm Cached | Warm Replay Wall |
+|---:|---:|---:|---:|---:|---:|
+| `8,192` | `0` | **`17,266.6 tok/s`** | `0.474 s` | `8,191` | **`12.0 ms`** (`681K tok/s`) |
+| `32,768` | `0` | **`14,965.5 tok/s`** | `2.190 s` | `32,767` | **`15.1 ms`** (`2.18M tok/s`) |
+| `65,536` | `0` | **`11,499.8 tok/s`** | `5.699 s` | `65,535` | **`19.4 ms`** (`3.38M tok/s`) |
+| `131,072` | `0` | **`7,897.6 tok/s`** | `16.597 s` | `131,071` | **`26.0 ms`** (`5.04M tok/s`) |
+| `262,080` *(supplement)* | `0` | **`4,919.0 tok/s`** | `53.279 s` | `262,079` | **`59.8 ms`** |
+
+#### 3. Fidelity, Needles, C4, Concurrency, Quality & Capabilities (`v0.4.2`)
+
+- **Teacher-Forced Prompt NLL (`echo`, `skip_tokens=32`, `55,671` tokens):** `0` non-finite in `15.89 s`.
+  - Protocol 6 launch: `short` **`1.68805`** (PPL `5.41`, **`+0.01212`** vs BF16 ref `1.67592`), `long_32k` **`0.82852`** (PPL `2.29`, **`+0.01004`** vs BF16 ref `0.81848`), overall **`1.20223`** (PPL `3.33`).
+  - Second fresh launch on `e5245ffc`: `short` **`1.68678`** (`+0.01086`), `long_32k` **`0.82852`** (`+0.01004`, bit-exact), overall `1.20168`. Both launches clear the `+0.015` drift limit on both slices.
+- **BF16 Reference Answers (`MiniCPM-o-5.5` 32-case bank, serial + 4-client overlap):** **`32 / 32`** (`1: 8/8`, `1: 8/8`, `4: 8/8 overlap=True`, `4: 8/8 overlap=True`).
+- **Protocol 6 Decode Fidelity (`visible-v2`):** **`8/8`** usable serial pairs and **`8/8`** usable four-client pairs with full top-5 token logprobs and bytes.
+- **Two-Hop Needles (`16K–128K`, `effort=low`):** **`20 / 24` (`83.33%`)** in `135.77 s` (`16K`: `6/6` in `11.94 s`; `32K`: `6/6` in `17.76 s`; `64K`: `5/6` in `36.68 s`; `128K`: **`3/6`** in `69.39 s`).
+- **Staggered C4 (`4 × ~18K`, 400 tokens, `ignore_eos=true`):** `3/3` measured rounds complete, median wall **`12.64 s`**, max visible gap **`0.33 s`**.
+- **RigMark Concurrency (`256` tokens, median of 3 rounds):** `c1` `188.55` (`199.01` stream), `c2` `172.87` (`90.45`), `c4` `240.48` (`63.53`), `c8` **`316.83 tok/s`** aggregate (`44.11` stream, `0.43 s` TTFT). Steady-state `B = 8` (`8 × 200` tokens, `ignore_eos=true`): **`332.58 tok/s`** aggregate (`4.811 s`).
+- **RigMark Quality (`12` agentic tasks):** `7 / 12` passed, **`12 / 12` finished cleanly** in `152.3 s` (down from `498.3 s` in `v0.4.1`).
+- **Capabilities (`MiniCPM-o-5.5` inline probes):** **`6 / 6` passed** (`text`, `chat`, `tools`, `reasoning`, `context` at `262,143` tokens, `vision`); `audio` and `video` require external evidence.
+- **Smoke & Opt-In Checks:** `install/smoke.py` (`ALL SPARKOMNI SMOKE TESTS PASSED`, `B=4` `215.9 tok/s`, Bank-0 duplex pin `409`, duplex step & lock-free barge-in), `n = 1..129` cold/warm boundary suite (`0.000000` max logprob delta on warm `+35`-token continuation), and opt-in `GLITTER_MINICPMO_SMQ2_ATTN=1` 32K sanity PASS.
+
 ## 2026-12-31 (`v0.4.1`) — Exact Dense FP8 Default, Fixed DSpark-15 (`216–352 tok/s`), and Full OpenAI/Benchmark API Compliance
 
 Measured on standalone out-of-tree `sparkomni-server v0.4.1` built via `install/build.sh --native` against pinned public `Enntity/glitter` with 0 compiler warnings (`Loaded in 4964.8 ms, weights 21.47 GiB, KV 15.05 GiB across 8 banks, scratch 2339.1 MiB, Attn=Dense-FP8, DSpark=ON, Audio=ON, Vision=ON, TTS=ON`).

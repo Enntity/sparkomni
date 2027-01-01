@@ -1,38 +1,42 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<p align="center"><img src="docs/assets/banner.png" alt="SparkOmni: MiniCPM-o 5.5 35B full-duplex omni-to-omni AI on one NVIDIA DGX Spark with Glitter — Exact Dense FP8 262K attention by default, 227 tok/s code, 216 tok/s prose, 352 tok/s structured decode via lossless DSpark-15, 374 tok/s B=8 concurrency, and 23x RT 24 kHz voice." width="100%"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="SparkOmni v0.4.2: MiniCPM-o 5.5 35B full-duplex omni-to-omni AI on one NVIDIA DGX Spark with Glitter — Native SM121 MXFP8 dense+shared prefill (+0.012 / +0.010 BF16 NLL drift, 32/32 reference answers), Exact Dense FP8 262K attention (20/24 2-hop needles), 231 tok/s code, 206 tok/s prose, 308 tok/s structured decode via lossless DSpark-15, 333 tok/s B=8 concurrency, and 23x RT 24 kHz voice." width="100%"></p>
 
 # SparkOmni
 
 **Run full-duplex vision, speech, 24 kHz voice, and continuous-batched 256K inference locally on one NVIDIA DGX Spark.**
 Send live video frames, microphone audio, HD images, or 256K-token prompts to one native
 C++20/CUDA SM121 server (`sparkomni-server`) powered by [Glitter](https://github.com/Enntity/glitter)
-and **MiniCPM-o 5.5** (`35B-A3B` MoE, NVFP4, Apache-2.0), and connect immediately with
-the built-in **Live Studio** web demo client or CLI.
+and **MiniCPM-o 5.5** (`35B-A3B` MoE, NVFP4 + MXFP8 prefill, Apache-2.0), and connect
+immediately with the built-in **Live Studio** web demo client or CLI.
 
-- **Exact Dense FP8 FlashAttention-2 across 262,144 (`256K`) tokens by default.**
-  Every full-attention layer runs exact Dense FP8 across the entire context window with zero
-  sparse pruning or 2-bit KV approximation (`18,540 tok/s` prefill at `8K`, `16,691 tok/s` at
-  `32K`, `12,841 tok/s` at `64K`, `8,477 tok/s` at `131K`, and `5,153 tok/s` at `262K`; exact
-  prompt cache replay completes in `13–68 ms` across `8K–262K`). On two-hop needle retrieval
-  (`effort=low`), Dense FP8 scores **`18/24`** overall (**`6/6`** at `16K`, **`6/6`** at
-  `32K`, **`5/6`** at `64K`, **`1/6`** at `128K`), up from `2/24` in `v0.4.0`. Skipping the
-  unused SMQ2 index buffers also cuts resident KV footprint by `1.26 GiB` (`15.05 GiB` across
-  8 banks, `~39.2 GiB` total). Opt-in experimental `SMQ2-8` acceleration (`17.5K tok/s` at
-  `262K` prefill, lower multi-hop recall past `32K`) remains available via
-  `GLITTER_MINICPMO_SMQ2_ATTN=1`.
-- **Lossless DSpark-15 speculative decode (`216–352 tok/s` real-world RigMark).**
-  Fixing an off-by-one Markov head row shift (`r = 0..14`, full 15 drafts + anchor = 16-row
-  CUDA-graphed greedy verification) lifted Protocol 5 RigMark `decode5` medians (`effort=low`,
-  `15/15` gates passed) to **`227.4 tok/s` code**, **`216.3 tok/s` prose**, and
-  **`351.7 tok/s` structured JSON** on one GB10 (up from `131.0 / 121.3 / 53.3 tok/s` in
-  `v0.4.0`), with exact greedy equivalence to serial `K=1` decode.
-- **True continuous-batched concurrency (`374 tok/s` at `B=8`, `388 tok/s` at `B=16`).**
+- **BF16-verified fidelity via native SM121 MXFP8 dense+shared prefill (`+0.012 / +0.010` NLL drift, `32/32` reference answers).**
+  `v0.4.2` keeps all 40 layers' dense recurrent/attention and shared-expert prefill projections
+  in native SM121 `cuBLASLt` MXFP8 (`E4M3FN`, block-32 `UE8M0` scales, `+1.35 GiB`) alongside
+  NVFP4 decode weights and `inv_g=32` W4A4 routed experts, with the stock rowwise FP8 LM head
+  and FP8 router unchanged. Prompt NLL drift against BF16 drops from `+0.0354` short / `+0.0320`
+  32K in `v0.4.1` to **`+0.0121` short / `+0.0100` 32K** (`1.6881 / 0.8285` NLL, `0` non-finite,
+  clearing the `+0.015` SparkModelBench tolerance on both slices across fresh launches) with
+  **`32/32`** BF16 reference answers across serial and 4-client overlap.
+- **Exact Dense FP8 FlashAttention-2 across 262,144 (`256K`) tokens + inline GDN checkpoints (`20/24` 2-hop needles).**
+  Every full-attention layer runs exact Dense FP8 across the full 262K window with zero sparse
+  pruning (`17,267 tok/s` prefill at `8K`, `14,966 tok/s` at `32K`, `11,500 tok/s` at `64K`,
+  `7,898 tok/s` at `131K`, and `4,919 tok/s` at `262K`; warm exact prompt replay completes in
+  `12–60 ms` across `8K–262K` via inline `~0.12 ms` mid-chunk `near_end` GDN checkpointing).
+  On Protocol 6 two-hop needle retrieval (`effort=low`), `v0.4.2` reaches **`20/24` (`83.3%`)**
+  overall (**`6/6`** at `16K`, **`6/6`** at `32K`, **`5/6`** at `64K`, and **`3/6`** at `128K`,
+  up from `18/24` and `1/6` at `128K` in `v0.4.1`). Opt-in experimental `SMQ2-8` acceleration
+  remains available via `GLITTER_MINICPMO_SMQ2_ATTN=1`.
+- **Lossless DSpark-15 speculative decode (`206–308 tok/s` Protocol 6 RigMark).**
+  Aligned 15-draft + anchor CUDA-graphed greedy verification delivers **`231.2 tok/s` code**,
+  **`206.4 tok/s` prose**, and **`307.6 tok/s` structured JSON** on one GB10 (single Protocol 6
+  session, `effort=low`, `13/15` gates), with exact greedy equivalence to serial `K=1` decode.
+- **True continuous-batched concurrency (`317–333 tok/s` at `B=8`, `388 tok/s` at `B=16`).**
   Coalesced multi-slot `M=B` NVFP4/MoE/GDN decode across up to **8 default (`491K` KV tokens
-  in `~39.2 GiB`)** or **16 configurable (`753K` KV tokens in `~48.2 GiB`)** concurrent KV
+  in `~40.6 GiB`)** or **16 configurable (`753K` KV tokens in `~49.6 GiB`)** concurrent KV
   banks, with automatic prefix-cache bank routing, `cache_salt` isolation,
   Shortest-Remaining-Prefill-First chunk interleaving, Bank-0 full-duplex pin protection,
   bounded queues (`429`/`503`), and session-isolated 24 kHz Token2Wav.
-- **Full OpenAI & benchmark API compatibility.**
+- **Full OpenAI & Protocol 6 benchmark API compatibility (`6/6` automated capability probes).**
   Includes `/tokenize`, `/v1/completions` (`text_completion` JSON and SSE, string or integer
   token-ID arrays, bounded `repeat_token` + `count` with pre-allocation validation), exact
   target-model `echo`/`prompt_logprobs` and chat output `logprobs` + `bytes`, `ignore_eos`,
@@ -55,53 +59,57 @@ the built-in **Live Studio** web demo client or CLI.
 
 ## Results on one DGX Spark (GB10 / SM121)
 
-Zero TensorRT, zero CUTLASS, and zero Python in the inference hot path. Every number below
-was measured live on one idle NVIDIA DGX Spark (`GB10`, 48 SMs, 128 GB UMA) using standalone
-`sparkomni-server v0.4.1` — see [results/README.md](results/README.md) for full receipts.
+Zero TensorRT, zero CUTLASS, and zero Python in the inference hot path. Every `v0.4.2` number
+below was measured live on one idle NVIDIA DGX Spark (`GB10`, 48 SMs, 128 GB UMA) using
+standalone `sparkomni-server v0.4.2` (`e5245ffc`, HF pack `b3c87b75`, `n=1` Protocol 6 session
+at `effort=low`) — see [results/README.md](results/README.md) for full receipts.
 
-### 1. Real-World Decode (`decode5`, `effort=low`, Default Dense FP8 + DSpark-15)
+### 1. Real-World Decode (`decode5`, `effort=low`, Default MXFP8 Prefill + Dense FP8 + DSpark-15)
 
-| Lane (5 runs each, `1,261–2,319` output tokens) | `v0.4.0` | **`v0.4.1`** | Speedup | Output Gates |
+| Lane (5 runs each, `992–3,637` output tokens) | `v0.4.0` | `v0.4.1` | **`v0.4.2`** | Output Gates |
 |---|---:|---:|---:|---:|
-| **Code** (Go package + table-driven tests) | `131.0 tok/s` | **`227.4 tok/s`** | `1.74×` | **5 / 5** |
-| **Prose** (~700-word engineering memo) | `121.3 tok/s` | **`216.3 tok/s`** | `1.78×` | **5 / 5** |
-| **Structured JSON** (50 exact integer-pair objects) | `53.3 tok/s` | **`351.7 tok/s`** | `6.60×` | **5 / 5** |
+| **Code** (Go package + table-driven tests) | `131.0 tok/s` | `239.4 tok/s` | **`231.2 tok/s`** | **5 / 5** |
+| **Prose** (~700-word engineering memo) | `121.3 tok/s` | `216.1 tok/s` | **`206.4 tok/s`** | **4 / 5** |
+| **Structured JSON** (50 exact integer-pair objects) | `53.3 tok/s` | `356.4 tok/s` | **`307.6 tok/s`** | **4 / 5** |
 
-### 2. 262,144 (`256K`) Context Scaling — Default Dense FP8 vs Experimental `SMQ2-8`
+### 2. 262,144 (`256K`) Context Scaling — Default Exact Dense FP8 + MXFP8 Prefill
 
-Measured cold via `/v1/completions` with exact integer token-ID arrays (`cache_salt`, `ignore_eos=true`) plus warm exact-prompt replay on the same bank:
+Measured cold via `/v1/completions` with exact integer token-ID arrays (`cache_salt`, `ignore_eos=true`,
+median of 3 pairs at `8K–131K` in Protocol 6; single pair at `262K`) plus warm exact-prompt replay:
 
-| Context Length | Default Dense FP8 Prefill | Warm Exact Replay | Dense FP8 `K=1` Decode | Experimental `SMQ2-8` Prefill | Experimental `SMQ2-8` `K=1` Decode |
-|---:|---:|---:|---:|---:|---:|
-| 8,192 | **18,540 tok/s** *(0.445 s)* | `13.0 ms` *(8,191 cached)* | 118.6 tok/s | 20,188 tok/s *(0.406 s)* | 115.1 tok/s |
-| 32,768 | **16,691 tok/s** *(1.969 s)* | `18.3 ms` *(32,767 cached)* | 103.2 tok/s | 19,325 tok/s *(1.696 s)* | 113.5 tok/s |
-| 65,536 | **12,841 tok/s** *(5.115 s)* | `24.7 ms` *(65,535 cached)* | 90.3 tok/s | 18,780 tok/s *(3.490 s)* | 110.1 tok/s |
-| 131,072 | **8,477 tok/s** *(15.48 s)* | `36.4 ms` *(131,071 cached)* | 70.6 tok/s | 18,364 tok/s *(7.137 s)* | 106.3 tok/s |
-| **262,080 (`256K`)** | **5,153 tok/s** *(50.91 s)* | **`68.0 ms`** *(262,079 cached)* | 50.3–51.7 tok/s | 17,484 tok/s *(14.99 s)* | 99.0–99.8 tok/s |
+| Context Length | Default Dense FP8 + MXFP8 Prefill | Cold TTFT | Warm Exact Replay | Dense FP8 `K=1` Decode |
+|---:|---:|---:|---:|---:|
+| 8,192 | **17,267 tok/s** | `0.474 s` | `12.0 ms` *(8,191 cached)* | 118.6 tok/s |
+| 32,768 | **14,966 tok/s** | `2.190 s` | `15.1 ms` *(32,767 cached)* | 103.2 tok/s |
+| 65,536 | **11,500 tok/s** | `5.699 s` | `19.4 ms` *(65,535 cached)* | 90.3 tok/s |
+| 131,072 | **7,898 tok/s** | `16.597 s` | `26.0 ms` *(131,071 cached)* | 70.6 tok/s |
+| **262,080 (`256K`)** | **4,919 tok/s** | `53.279 s` | **`59.8 ms`** *(262,079 cached)* | 50.3–51.7 tok/s |
 
-### 3. Long-Context Quality, Fidelity & Compliance (`v0.4.1`, Default Dense FP8)
+### 3. Long-Context Quality, BF16 Fidelity & Compliance (`v0.4.2`, Default Dense FP8 + MXFP8 Prefill)
 
 | Check | Result | Notes |
 |---|---:|---|
-| Two-Hop Needles (`16K / 32K / 64K / 128K`, `effort=low`) | **`18 / 24` (`75%`)** | **`6/6` @ 16K · `6/6` @ 32K · `5/6` @ 64K** (`17/18` through 76K) · `1/6` @ 128K (up from `2/24` in `v0.4.0`) |
-| Teacher-Forced Fidelity (`short` 46 chunks + `long_32k`) | **`0` non-finite** | `55,671` scored tokens · `short` PPL `5.5294`, `long_32k` PPL `2.3407`, overall PPL `3.4015` (`16.7 s`, `echo` mode) |
-| API & Feature Compliance (`effort=low`, `262144` ctx) | **`10 / 11`** | `text`, `chat`, `tools`, `streaming_tools`, `reasoning`, `thinking_toggle`, `structured`, `context`, `completions`, `cached_tokens` PASS (`vision` passes 2/2 with `thinking=false`, explains color verbosely under `thinking=true`) |
-| Single-Needle NIAH (`16K → 245,049` tok) | **`6 / 6` PASS** | Verified across full 256K context |
+| Prompt NLL vs BF16 (`short` 46 chunks + `long_32k`) | **`+0.0121 / +0.0100`** | `55,671` tokens, `0` non-finite (`15.89 s`); `short` `1.6881` (PPL `5.41`), `32K` `0.8285` (PPL `2.29`), 2nd launch `+0.0109 / +0.0100` — both inside `+0.015` limit |
+| BF16 Reference Answers (`serial` + `4-client overlap`) | **`32 / 32`** | `16/16` serial + `16/16` 4-client concurrent overlap verified on `e5245ffc` |
+| Two-Hop Needles (`16K / 32K / 64K / 128K`, `effort=low`) | **`20 / 24` (`83.3%`)** | **`6/6` @ 16K · `6/6` @ 32K · `5/6` @ 64K · `3/6` @ 128K** (`135.8 s`, up from `18/24` in `v0.4.1`) |
+| Protocol 6 Capability Probes (`MiniCPM-o-5.5`, `262K`) | **`6 / 6` PASS** | `text`, `chat`, `tools`, `reasoning`, `context` (`262,143` tok), `vision` PASS (`audio`/`video` verified via `smoke.py` & duplex) |
+| Protocol 6 Decode Fidelity (`visible-v2`) | **`8/8` + `8/8`** | Full top-5 token logprobs + bytes across serial and 4-client streams |
+| Staggered C4 (`4 × ~18K`, 400 tokens) | **`12.64 s` median** | `3/3` rounds complete, max visible gap `0.33 s` |
 
 ### 4. Continuous-Batched Concurrency (`sparkomni-server`, End-to-End HTTP)
 
 Single requests (`B=1`) automatically use CUDA-graphed **DSpark-15** speculative decoding
-(**`216–352 tok/s`** across prose, code, and structured JSON). When `B >= 2` requests overlap,
+(**`206–308 tok/s`** across prose, code, and structured JSON). When `B >= 2` requests overlap,
 the scheduler runs coalesced `M=B` NVFP4/MoE/GDN batched decode across independent KV banks:
 
 | Concurrent Requests (`B`) | Aggregate Throughput | Per-User Speed | Resident Memory (`128 GB` UMA) |
 |---:|---:|---:|---:|
-| **1** *(DSpark-15)* | **216–352 tok/s** | 216–352 tok/s | `~39.2 GiB` *(8 banks: `262K + 7×32K`)* |
-| **1** *(serial `K=1`)* | **115.7–125.6 tok/s** | 115.7–125.6 tok/s | `~39.2 GiB` *(8 banks: `491K` total KV)* |
-| **2** | **164.6 tok/s** | 82.3 tok/s | `~39.2 GiB` |
-| **4** | **223.2 tok/s** | 55.8 tok/s | `~39.2 GiB` |
-| **8** *(default max, `v0.4.1`)* | **374.2 tok/s** | 47.2 tok/s median | `~39.2 GiB` *(leaves `~88.8 GiB` free)* |
-| **16** *(`--max-concurrent 16`)* | **388.0 tok/s** | 24.3 tok/s | `~48.2 GiB` *(16 banks: `753K` total KV)* |
+| **1** *(DSpark-15)* | **206–308 tok/s** | 206–308 tok/s | `~40.6 GiB` *(8 banks: `262K + 7×32K`)* |
+| **1** *(RigMark C1 / serial `K=1`)* | **188.6 / 115.7–125.6 tok/s** | 199.0 / 115.7–125.6 tok/s | `~40.6 GiB` *(8 banks: `491K` total KV)* |
+| **2** *(Protocol 6 C2)* | **172.9 tok/s** | 90.5 tok/s | `~40.6 GiB` |
+| **4** *(Protocol 6 C4)* | **240.5 tok/s** | 63.5 tok/s | `~40.6 GiB` |
+| **8** *(default max, Protocol 6 / steady-state)* | **316.8 / 332.6 tok/s** | 44.1 / 42.1 tok/s | `~40.6 GiB` *(leaves `~87.4 GiB` free)* |
+| **16** *(`--max-concurrent 16`)* | **388.0 tok/s** | 24.3 tok/s | `~49.6 GiB` *(16 banks: `753K` total KV)* |
 
 - **Full-Duplex 1 Hz TDM Pipeline:** `Whisper-Medium 24L` **`6.76 ms`** / 1 s PCM ·
   `MiniCPMV4_7 27L` **`43.49 ms`** / 448×448 frame · `MiniCPMTTS 20L` **`46.58 ms`** / 1 s speech ·
@@ -137,7 +145,7 @@ Then open **`http://127.0.0.1:8080`** in Chrome or Safari.
   ```bash
   MAX_CONCURRENT=16 ./start.sh
   ```
-- **Opt into experimental `SMQ2-8` long-context acceleration (`17.5K tok/s` prefill at `262K`, lower multi-hop recall past `32K`):**
+- **Opt into experimental `SMQ2-8` long-context acceleration (faster past `64K`, lower multi-hop recall past `32K`):**
   ```bash
   GLITTER_MINICPMO_SMQ2_ATTN=1 ./start.sh
   ```
@@ -208,7 +216,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `--max-concurrent` / `MAX_CONCURRENT` | `8` | Concurrent KV slots & continuous batch size (`1..16`) |
 | `--max-ctx` / `MAX_CTX` | `262144` | Primary Bank 0 context capacity (256K & full-duplex) |
 | `--slot-ctx` / `SLOT_CTX` | `32768` | Secondary Banks `1..N-1` context capacity |
-| `GLITTER_MINICPMO_SMQ2_ATTN=1` | `0` | Opt into experimental `SMQ2-8` attention for both prefill and decode (`17.5K tok/s` @ 262K; trades multi-hop recall past 32K) |
+| `GLITTER_MINICPMO_PREFILL_MXFP8` | `1` *(auto)* | Native SM121 MXFP8 dense+shared prefill weights (`0` falls back to NVFP4 prefill) |
+| `GLITTER_MINICPMO_INLINE_NEAR_END` | `1` | Inline mid-chunk `near_end` GDN prefix checkpointing (`0` disables inline checkpoints) |
+| `GLITTER_MINICPMO_SMQ2_ATTN=1` | `0` | Opt into experimental `SMQ2-8` attention for both prefill and decode (faster at 262K; trades multi-hop recall past 32K) |
 | `GLITTER_MINICPMO_SMQ2_PREFILL=1` | `0` | Opt into experimental `SMQ2-8` prefill while keeping exact Dense FP8 decode |
 | `GLITTER_MINICPMO_SMQ2_DECODE=1` | `0` | Opt into experimental `SMQ2-8` decode while keeping exact Dense FP8 prefill |
 | `GLITTER_MINICPMO_TOOL_LOOP_LIMIT` | `3` | Suppress tool calls after N consecutive identical assistant tool invocations (`0` disables the guard) |
