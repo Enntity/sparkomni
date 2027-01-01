@@ -2036,22 +2036,11 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload,
     if (eff == "none" || eff == "minimal" || eff == "off") {
       params.enable_thinking = false;
       params.thinking_token_budget = 0u;
-    } else if (eff == "low") {
-      if (!has_explicit_thinking || explicit_thinking) {
-        params.enable_thinking = true;
-        params.thinking_token_budget = 1024u;
-      }
-    } else if (eff == "medium") {
-      if (!has_explicit_thinking || explicit_thinking) {
-        params.enable_thinking = true;
-        params.thinking_token_budget = 2048u;
-      }
-    } else if (eff == "high") {
-      if (!has_explicit_thinking || explicit_thinking) {
-        params.enable_thinking = true;
-        params.thinking_token_budget = 8192u;
-      }
-    } else if (eff == "xhigh") {
+    } else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") {
+      // MiniCPM-o 5.5 uses binary thinking (<think> on/off) with no native effort token.
+      // Do not impose an artificial hard </think> token guillotine that can truncate
+      // in-progress answers or trigger empty visible replies; callers wanting a hard cap
+      // can pass explicit `thinking_token_budget`.
       if (!has_explicit_thinking || explicit_thinking) {
         params.enable_thinking = true;
         params.thinking_token_budget = 0u;
