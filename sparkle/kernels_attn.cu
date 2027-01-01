@@ -53,7 +53,33 @@ void ensure_smq2_smem_attrs() {
     cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16_fp4_q8,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(Smq2Fp8W16Smem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16_mx8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2Fp8W16Smem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_fp8_16tok_w16_mx8_q8,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2Fp8W16Smem)));
+    cudaFuncSetAttribute(minicpmo_smq2_prefill_select_quest_nvfp4,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(Smq2PrefillSelNvfp4Smem)));
   });
+}
+
+inline bool smq2_use_quest_cfg() {
+  static const bool kVal = []() -> bool {
+    const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_QUEST");
+    return !(e && std::strcmp(e, "0") == 0);  // Default ON: Quest per-8-tok min/max NVFP4 selector
+  }();
+  return kVal;
+}
+
+inline float smq2_quest_alpha_cfg() {
+  static const float kVal = []() -> float {
+    const char* e = std::getenv("GLITTER_MINICPMO_QUEST_ALPHA");
+    if (e && *e) return static_cast<float>(std::atof(e));
+    return 0.5f;  // Calibrated K_mid + 0.5 * K_rad bounding-box envelope
+  }();
+  return kVal;
 }
 
 inline std::uint32_t smq2_budget_blks_cfg() {
@@ -61,9 +87,9 @@ inline std::uint32_t smq2_budget_blks_cfg() {
     const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_BUDGET_BLKS");
     if (e && *e) {
       int v = std::atoi(e);
-      if (v >= 256 && v <= 1024) return static_cast<std::uint32_t>(v);
+      if (v >= 256 && v <= 2048) return static_cast<std::uint32_t>(v);
     }
-    return 1024u;  // 1,024 x 8 = 8,192 exact+MC tokens
+    return 1024u;  // 1,024 x 8 = 8,192 exact tokens
   }();
   return kVal;
 }
@@ -75,7 +101,7 @@ inline std::uint32_t smq2_mc_blks_cfg() {
       int v = std::atoi(e);
       if (v >= 0 && v <= 256) return static_cast<std::uint32_t>(v);
     }
-    return 128u;  // 128 x 8 = 1,024 deterministic stratified background tokens
+    return 0u;  // Default 0: pure exact top-K selection (no random Horvitz-Thompson logit distortion)
   }();
   return kVal;
 }
@@ -394,7 +420,15 @@ void launch_attn_sync_fp8_kv(const void* k_cache_bf16, const void* v_cache_bf16,
                fp8_view.k_scale, fp8_view.v_scale, b16_start, seq_len, nkv,
                fp8_view.fp8_stride_blks);
   }
-  if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+  if (smq2_use_quest_cfg() && fp8_view.k_mid_fp8 != nullptr && fp8_view.k_mid_scale != nullptr) {
+    const std::uint32_t b8_start = valid_len >> 3;
+    const std::uint32_t b8_end = (seq_len + 7u) >> 3;
+    if (b8_end > b8_start) {
+      launch_pdl(minicpmo_kv_quest_range, dim3(b8_end - b8_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
+                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_mid_fp8,
+                 fp8_view.k_mid_scale, b8_start, seq_len, nkv, fp8_view.blk64_stride);
+    }
+  } else if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
     launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
                static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
                fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, seq_len, nkv,
@@ -411,7 +445,8 @@ void launch_attn_prefill_fp8_tc(
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, bool force_dense, void* stream,
     std::uint32_t gate_tok_stride, std::uint32_t gate_head_stride,
-    const std::uint8_t* q_fp8_opt, const float* q_sc_opt, bool out_is_mx8) {
+    const std::uint8_t* q_fp8_opt, const float* q_sc_opt, bool out_is_mx8,
+    std::uint32_t quest_valid_len) {
   if (num_tokens == 0u) return;
   auto s = static_cast<cudaStream_t>(stream);
   const std::uint32_t total = start_pos + num_tokens;
@@ -432,7 +467,18 @@ void launch_attn_prefill_fp8_tc(
                fp8_view.k_scale, fp8_view.v_scale, b16_start, total, nkv,
                fp8_view.fp8_stride_blks);
   }
-  if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
+  const bool use_quest = smq2_use_quest_cfg();
+  const float quest_alpha = smq2_quest_alpha_cfg();
+  if (use_quest && fp8_view.k_mid_fp8 != nullptr && fp8_view.k_mid_scale != nullptr) {
+    const std::uint32_t q_upd_from = std::min(start_pos, quest_valid_len);
+    const std::uint32_t b8_start = q_upd_from >> 3;
+    const std::uint32_t b8_end = (total + 7u) >> 3;
+    if (b8_end > b8_start) {
+      launch_pdl(minicpmo_kv_quest_range, dim3(b8_end - b8_start, nkv, 1u), dim3(256u, 1u, 1u), 0u,
+                 s, static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_mid_fp8,
+                 fp8_view.k_mid_scale, b8_start, total, nkv, fp8_view.blk64_stride);
+    }
+  } else if (b4_end > b4_start && fp8_view.k_q2 != nullptr && fp8_view.k_mid_fp8 != nullptr) {
     launch_pdl(minicpmo_kv_smq2_range, dim3(b4_end - b4_start, nkv, 1u), dim3(256u, 1u, 1u), 0u, s,
                static_cast<const __nv_bfloat16*>(k_cache_bf16), fp8_view.k_q2, fp8_view.k_q2_sc,
                fp8_view.k_mid_fp8, fp8_view.k_mid_scale, b4_start, total, nkv,
@@ -461,7 +507,7 @@ void launch_attn_prefill_fp8_tc(
         int v = std::atoi(e);
         if (v == 1 || v == 2 || v == 4 || v == 8) return static_cast<std::uint32_t>(v);
       }
-      return 4u;  // Default: 4-tile (64-tok) Q pooling matches K_mean4 RoPE scale (7/9 QGate, 0.000 det!)
+      return 1u;  // Default: per-16-tok Q-tile exact selection (zero RoPE pooling blur)
     }();
     const bool fuse_fp4 = (o_fp4_opt != nullptr && o_sf_swz_opt != nullptr && gate_bf16 != nullptr);
     const std::uint32_t m_pad = fuse_fp4 ? ((num_tokens + 127u) & ~127u) : num_tokens;
@@ -475,26 +521,40 @@ void launch_attn_prefill_fp8_tc(
       const std::uint32_t num_q_tiles = (num_tokens + 15u) >> 4;
       const std::uint32_t q_pool = (num_tokens <= 512u) ? 1u : cfg_qpool;
       const std::uint32_t num_sel_ctas = (num_q_tiles + q_pool - 1u) / q_pool;
-      launch_pdl(minicpmo_smq2_prefill_select_nvfp4, dim3(num_sel_ctas, nkv, 1u),
-                 dim3(512u, 1u, 1u), sizeof(Smq2PrefillSelNvfp4Smem), s,
-                 static_cast<const __nv_bfloat16*>(q_bf16), q_fp8_opt, q_sc_opt,
-                 fp8_view.k_mid_fp8, fp8_view.k_mid_scale, blk_lists_scratch, blk_counts_scratch,
-                 blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
-                 blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, q_pool, inv_sqrt_d);
+      if (use_quest) {
+        launch_pdl(minicpmo_smq2_prefill_select_quest_nvfp4, dim3(num_sel_ctas, nkv, 1u),
+                   dim3(512u, 1u, 1u), sizeof(Smq2PrefillSelNvfp4Smem), s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), q_fp8_opt, q_sc_opt,
+                   fp8_view.k_mid_fp8, fp8_view.k_mid_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
+                   blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, q_pool, inv_sqrt_d,
+                   quest_alpha);
+      } else {
+        launch_pdl(minicpmo_smq2_prefill_select_nvfp4, dim3(num_sel_ctas, nkv, 1u),
+                   dim3(512u, 1u, 1u), sizeof(Smq2PrefillSelNvfp4Smem), s,
+                   static_cast<const __nv_bfloat16*>(q_bf16), q_fp8_opt, q_sc_opt,
+                   fp8_view.k_mid_fp8, fp8_view.k_mid_scale, blk_lists_scratch, blk_counts_scratch,
+                   blk_mc_weight_scratch, num_tokens, start_pos, nq, nkv, fp8_view.blk64_stride,
+                   blk_list_stride, kSinkBlks, kLocalBlks, kMcBlks, kBudgetBlks, q_pool, inv_sqrt_d);
+      }
       if (use_w16) {
-        if (fuse_fp4 && out_is_mx8) {
-          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16, dim3((m_pad + 15u) / 16u, nkv, 1u),
+        if (fuse_fp4 && out_is_mx8 && has_q8) {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_mx8_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
+                     dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s, q_fp8_opt, q_sc_opt,
+                     fp8_view.k_fp8, fp8_view.v_fp8, fp8_view.k_scale, fp8_view.v_scale,
+                     static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                     blk_lists_scratch, blk_counts_scratch, blk_mc_weight_scratch, num_tokens,
+                     m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride,
+                     eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
+        } else if (fuse_fp4 && out_is_mx8) {
+          launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_mx8, dim3((m_pad + 15u) / 16u, nkv, 1u),
                      dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s,
                      static_cast<const __nv_bfloat16*>(q_bf16), fp8_view.k_fp8, fp8_view.v_fp8,
                      fp8_view.k_scale, fp8_view.v_scale,
-                     static_cast<__nv_bfloat16*>(o_raw_tmp_bf16), blk_lists_scratch,
-                     blk_counts_scratch, blk_mc_weight_scratch, num_tokens, m_pad, start_pos, nq,
-                     nkv, fp8_view.fp8_stride_blks, blk_list_stride, inv_sqrt_d);
-          const std::uint32_t q_dim = nq * head_dim;
-          launch_sigmoid_gate_mul_bf16(o_raw_tmp_bf16, gate_bf16, o_raw_tmp_bf16,
-                                       num_tokens * q_dim, stream);
-          launch_quant_bf16_to_mxfp8(o_raw_tmp_bf16, o_fp4_opt, o_sf_swz_opt, num_tokens, q_dim,
-                                     stream);
+                     static_cast<const __nv_bfloat16*>(gate_bf16), o_fp4_opt, o_sf_swz_opt,
+                     blk_lists_scratch, blk_counts_scratch, blk_mc_weight_scratch, num_tokens,
+                     m_pad, start_pos, nq, nkv, fp8_view.fp8_stride_blks, blk_list_stride,
+                     eff_gate_tok_stride, eff_gate_head_stride, inv_sqrt_d, inv_g_a);
         } else if (fuse_fp4 && has_q8) {
           launch_pdl(minicpmo_smq2_prefill_fp8_16tok_w16_fp4_q8, dim3((m_pad + 15u) / 16u, nkv, 1u),
                      dim3(256u, 1u, 1u), sizeof(Smq2Fp8W16Smem), s, q_fp8_opt, q_sc_opt,

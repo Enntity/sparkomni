@@ -395,7 +395,8 @@ void launch_attn_prefill_fp8_tc(
     std::uint32_t num_tokens, std::uint32_t start_pos, std::uint32_t nq, std::uint32_t nkv,
     std::uint32_t head_dim, bool force_dense, void* stream,
     std::uint32_t gate_tok_stride = 0u, std::uint32_t gate_head_stride = 0u,
-    const std::uint8_t* q_fp8_opt = nullptr, const float* q_sc_opt = nullptr, bool out_is_mx8 = false);
+    const std::uint8_t* q_fp8_opt = nullptr, const float* q_sc_opt = nullptr, bool out_is_mx8 = false,
+    std::uint32_t quest_valid_len = 0u);
 
 /// Exact BF16 FlashAttention-2 prefill (`16Q/2KV/HD=256`) for parity verification / short sequences.
 void launch_attn_prefill_bf16_tc(const void* q_bf16, const void* k_cache_bf16,

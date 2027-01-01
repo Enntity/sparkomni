@@ -237,6 +237,7 @@ void MiniCpmoEngine::unload() noexcept {
       bk.d_fp8_kv_slab = nullptr;
     }
     bk.fp8_valid_len = 0u;
+    bk.quest_valid_len = 0u;
   }
   if (h_pinned_io_) {
     cudaFreeHost(h_pinned_io_);
@@ -323,20 +324,19 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
     const char* e = std::getenv(name);
     return (e && std::strcmp(e, val) == 0);
   };
-  // Default: 100% Exact Dense FP8 FlashAttention-2 across full 262K context (lossless recall).
-  // Opt-in experimental SMQ2-8 acceleration: GLITTER_MINICPMO_SMQ2_ATTN=1 (or _SMQ2_PREFILL=1 /
-  // _SMQ2_DECODE=1 / _DENSE_PREFILL=0 / _DENSE_DECODE=0).
+  // Default (v0.4.4): Quest-Hybrid-FP8 long-context prefill (<=16K 100% Exact Dense FP8;
+  // >16K retrieval layers L4 & L5 Exact Dense FP8 + 8 layers Quest min/max NVFP4, a=0.5, b=1024,
+  // qpool=1, MC=0, 256-aligned 512-tok dense tail) + 100% Exact Dense FP8 decode.
+  // Escape hatch: GLITTER_MINICPMO_FORCE_DENSE=1 (or GLITTER_MINICPMO_DENSE_PREFILL=1) forces
+  // 100% Exact Dense FP8 prefill on all 10 full-attention layers.
   const bool opt_smq2_all = env_eq("GLITTER_MINICPMO_SMQ2_ATTN", "1");
-  force_dense_prefill_ = !(opt_smq2_all || env_eq("GLITTER_MINICPMO_SMQ2_PREFILL", "1") ||
-                           env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "0"));
+  force_dense_prefill_ =
+      env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1") || env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1");
   force_dense_decode_ = !(opt_smq2_all || env_eq("GLITTER_MINICPMO_SMQ2_DECODE", "1") ||
                           env_eq("GLITTER_MINICPMO_DENSE_DECODE", "0"));
-  if (env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1")) {
-    force_dense_prefill_ = true;
+  if (env_eq("GLITTER_MINICPMO_FORCE_DENSE", "1") || env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1")) {
     force_dense_decode_ = true;
   }
-  if (env_eq("GLITTER_MINICPMO_DENSE_PREFILL", "1")) force_dense_prefill_ = true;
-  if (env_eq("GLITTER_MINICPMO_DENSE_DECODE", "1")) force_dense_decode_ = true;
 
   // Stream the ENTIRE 256B-aligned `.glit` payload slab into ONE contiguous WeightArena region!
   const std::size_t payload_sz = gf.payload_bytes();
@@ -773,11 +773,12 @@ bool MiniCpmoEngine::load(const std::string& glit_path, const std::string& token
   }
 
   loaded_ = true;
-  const char* attn_mode = use_bf16_attn_
-                              ? "BF16"
-                              : ((force_dense_prefill_ && force_dense_decode_)
-                                     ? "Dense-FP8"
-                                     : "SMQ2-FP8");
+  const char* attn_mode =
+      use_bf16_attn_
+          ? "BF16"
+          : ((force_dense_prefill_ && force_dense_decode_)
+                 ? "Dense-FP8"
+                 : (force_dense_decode_ ? "Quest-Hybrid-FP8" : "SMQ2-FP8"));
   std::fprintf(stderr,
                "[glitter-minicpmo] Loaded in %.1f ms (weights %.2f GiB, KV %.2f GiB across %d "
                "banks, scratch %.1f MiB, Prefill=%s, Attn=%s, DSpark=%s, Audio=%s, Vision=%s, TTS=%s)\n",
@@ -837,8 +838,9 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
         align256(static_cast<std::size_t>(bk.max_ctx) * cfg_.attn_kv_dim() * 2u);
     const std::size_t kv_slab_sz = kNumFullLayers * 2u * one_kv;
 
-    // Persistent per-bank FP8 KV shadow (+ optional SMQ2-8 Q2_g32 / K_mean4 index only when SMQ2 is enabled)
-    const bool need_smq2_index = !use_bf16_attn_ && (!force_dense_prefill_ || !force_dense_decode_);
+    // Persistent per-bank FP8 KV shadow (+ lean 144B/slot Quest index for prefill; Q2_g32 only if sparse decode)
+    const bool need_q2_index = !use_bf16_attn_ && !force_dense_decode_;
+    const bool need_quest_index = !use_bf16_attn_ && (!force_dense_prefill_ || !force_dense_decode_);
     const std::uint32_t max_ctx_pad64 = (bk.max_ctx + 63u) & ~63u;
     const std::uint32_t fp8_stride_blks = max_ctx_pad64 >> 2;
     const std::uint32_t blk4_stride = fp8_stride_blks;
@@ -846,10 +848,10 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
     const std::size_t one_k_fp8 = align256(nkv_sz * max_ctx_pad64 * 256u);
     const std::size_t one_v_fp8 = align256(nkv_sz * fp8_stride_blks * 256u * 4u);
     const std::size_t one_sc = align256(nkv_sz * max_ctx_pad64 * 4u);
-    const std::size_t one_k_q2 = need_smq2_index ? align256(nkv_sz * max_ctx_pad64 * 16u * 4u) : 0u;
-    const std::size_t one_k_q2_sc = need_smq2_index ? align256(nkv_sz * max_ctx_pad64 * 8u) : 0u;
-    const std::size_t one_k_m4 = need_smq2_index ? align256(nkv_sz * blk4_stride * 256u) : 0u;
-    const std::size_t one_k_m4_sc = need_smq2_index ? align256(nkv_sz * blk4_stride * 4u) : 0u;
+    const std::size_t one_k_q2 = need_q2_index ? align256(nkv_sz * max_ctx_pad64 * 16u * 4u) : 0u;
+    const std::size_t one_k_q2_sc = need_q2_index ? align256(nkv_sz * max_ctx_pad64 * 8u) : 0u;
+    const std::size_t one_k_m4 = need_quest_index ? align256(nkv_sz * blk4_stride * 144u) : 0u;
+    const std::size_t one_k_m4_sc = need_quest_index ? align256(nkv_sz * blk4_stride * 4u) : 0u;
     const std::size_t one_fp8_layer =
         one_k_fp8 + one_v_fp8 + 2u * one_sc + one_k_q2 + one_k_q2_sc + one_k_m4 + one_k_m4_sc;
     const std::size_t fp8_slab_sz = kNumFullLayers * one_fp8_layer;
@@ -863,6 +865,7 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
     }
     kv_bytes_ += kv_slab_sz + fp8_slab_sz + gdn_state_per_bank + stage_per_bank;
     bk.fp8_valid_len = 0u;
+    bk.quest_valid_len = 0u;
 
     auto* kp = static_cast<std::uint8_t*>(bk.d_kv_slab);
     auto* fp = static_cast<std::uint8_t*>(bk.d_fp8_kv_slab);
@@ -877,14 +880,17 @@ bool MiniCpmoEngine::init_runtime_buffers(void* stream, std::string* err_out) {
       fv.v_fp8 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_v_fp8;
       fv.k_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
       fv.v_scale = reinterpret_cast<float*>(lp + lo); lo += one_sc;
-      if (need_smq2_index) {
+      if (need_q2_index) {
         fv.k_q2 = reinterpret_cast<std::uint32_t*>(lp + lo); lo += one_k_q2;
         fv.k_q2_sc = lp + lo; lo += one_k_q2_sc;
-        fv.k_mid_fp8 = lp + lo; lo += one_k_m4;
-        fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_k_m4_sc;
       } else {
         fv.k_q2 = nullptr;
         fv.k_q2_sc = nullptr;
+      }
+      if (need_quest_index) {
+        fv.k_mid_fp8 = lp + lo; lo += one_k_m4;
+        fv.k_mid_scale = reinterpret_cast<float*>(lp + lo); lo += one_k_m4_sc;
+      } else {
         fv.k_mid_fp8 = nullptr;
         fv.k_mid_scale = nullptr;
       }
@@ -1070,6 +1076,7 @@ void MiniCpmoEngine::reset_cache(void* stream, int bank) {
     bk.seq_len = 0u;
     bk.rope_pos = 0u;
     bk.fp8_valid_len = 0u;
+    bk.quest_valid_len = 0u;
     bk.pending_gdn_commit = 0u;
     bk.cached_tokens.clear();
     bk.cache_salt.clear();
@@ -1147,6 +1154,7 @@ void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::ui
     bk.seq_len = 0u;
     bk.rope_pos = 0u;
     bk.fp8_valid_len = 0u;
+    bk.quest_valid_len = 0u;
     bk.cached_tokens.clear();
     bk.cache_salt = std::string(cache_salt);
 #if GLITTER_HAS_CUDA
@@ -1188,6 +1196,7 @@ void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::ui
     bk.seq_len = static_cast<std::uint32_t>(ck.tokens.size());
     bk.rope_pos = ck.rope_pos;
     bk.fp8_valid_len = std::min(bk.fp8_valid_len, bk.seq_len);
+    bk.quest_valid_len = std::min(bk.quest_valid_len, bk.seq_len);
 #if GLITTER_HAS_CUDA
     cudaMemcpyAsync(bk.d_gdn_slab, ck.d_gdn_snapshot, bk.gdn_state_bytes, cudaMemcpyDeviceToDevice,
                     static_cast<cudaStream_t>(stream));
@@ -1197,6 +1206,7 @@ void MiniCpmoEngine::try_restore_best_prefix(int bank, const std::vector<std::ui
     bk.seq_len = 0u;
     bk.rope_pos = 0u;
     bk.fp8_valid_len = 0u;
+    bk.quest_valid_len = 0u;
     bk.cached_tokens.clear();
     bk.cache_salt = std::string(cache_salt);
 #if GLITTER_HAS_CUDA
@@ -1271,14 +1281,14 @@ bool MiniCpmoEngine::prefill_range(
     if (cancel_cb && cancel_cb()) return true;
     const std::uint32_t abs_pos = start_idx + done;
     std::uint32_t n = std::min(c_lim, count - done);
-    if (!force_dense_prefill_ && !force_dense_override && prompt_lps_out == nullptr &&
+    if (!force_dense_prefill_ && !force_dense_override &&
         !use_bf16_attn_ && abs_pos < dense_tail_start && abs_pos + n > dense_tail_start) {
       n = dense_tail_start - abs_pos;
     }
     const std::uint32_t pos0 = bk.seq_len;
     const bool is_last_chunk = (done + n == count);
     const bool chunk_force_dense = force_dense_prefill_ || force_dense_override ||
-                                   (prompt_lps_out != nullptr) || (abs_pos >= dense_tail_start);
+                                   (abs_pos >= dense_tail_start);
     const bool capture_dspark_chunk =
         feed_dspark_ctx && dspark_.loaded() && (pos0 + n > dspark_win_start);
 
@@ -1589,7 +1599,7 @@ bool MiniCpmoEngine::prefill_range(
         // ── Gated Full Attention Layer ──
         const bool use_fp8_fa2 = !use_bf16_attn_ && (pos0 + n > 64u);
         const bool zero_copy_gate = allow_fa2_w16_gate && use_fp8_fa2 && use_fast_dense &&
-                                    (n >= 64u) && (!out_mx8 || chunk_force_dense);
+                                    (n >= 64u);
         const bool use_qfp8 = allow_attn_qfp8 && zero_copy_gate && (cfg_.attn_head_dim == 256u);
         auto* q_fp8_ptr = use_qfp8 ? static_cast<std::uint8_t*>(d_z_or_q_) : nullptr;
         auto* q_sc_ptr =
@@ -1651,6 +1661,17 @@ bool MiniCpmoEngine::prefill_range(
                                      cfg_.attn_head_dim
                                : 0u;
             const std::uint32_t g_hd_st = zero_copy_gate ? (2u * cfg_.attn_head_dim) : 0u;
+            static const std::uint32_t smq2_dense_mask = []() -> std::uint32_t {
+              const char* e = std::getenv("GLITTER_MINICPMO_SMQ2_DENSE_LAYERS");
+              if (!e || !*e) return 0x030u;  // Default: retrieval layers L4 & L5 Exact Dense FP8
+              if (e[0] == '0' && (e[1] == 'x' || e[1] == 'X')) {
+                return static_cast<std::uint32_t>(std::strtoul(e, nullptr, 16));
+              }
+              const int n_first = std::max(0, std::atoi(e));
+              return (n_first >= 32) ? 0xFFFFFFFFu : ((1u << n_first) - 1u);
+            }();
+            const bool layer_force_dense =
+                chunk_force_dense || (((smq2_dense_mask >> lw.full_idx) & 1u) != 0u);
             launch_attn_prefill_fp8_tc(
                 d_z_or_q_, bk.d_k_cache[lw.full_idx], bk.d_v_cache[lw.full_idx], gate_ptr,
                 use_fast_dense ? nullptr : d_attn_o_raw_, use_fast_dense ? d_aux_fp4_ : nullptr,
@@ -1658,8 +1679,8 @@ bool MiniCpmoEngine::prefill_range(
                 bk.fp8_layers[lw.full_idx], bk.fp8_valid_len, d_attn_blk_lists_, d_attn_blk_counts_,
                 d_attn_blk_mc_weight_, kMaxSparseSelBlks, d_proj_big_, n, pos0,
                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.attn_head_dim,
-                chunk_force_dense, stream, g_tok_st, g_hd_st, q_fp8_ptr, q_sc_ptr,
-                out_mx8);
+                layer_force_dense, stream, g_tok_st, g_hd_st, q_fp8_ptr, q_sc_ptr,
+                out_mx8, bk.quest_valid_len);
           } else {
             const bool bf_attn_fp4 = use_w4a4_dense && (!out_mx8);
             launch_attn_prefill_bf16_tc(
@@ -2051,6 +2072,7 @@ bool MiniCpmoEngine::prefill_range(
     bk.seq_len += n;
     if (!use_bf16_attn_ && (pos0 + n > 64u)) {
       bk.fp8_valid_len = bk.seq_len;
+      if (!use_splitk_tail) bk.quest_valid_len = bk.seq_len;
     }
     if (canvas_pos != nullptr && canvas_pos->pos_t.size() >= start_idx + done + n) {
       std::uint32_t mx = bk.rope_pos;
@@ -3064,7 +3086,7 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     if (cl > cur && cl < total) {
       if (!prefill_range(bank, prompt_ids, cur, cl - cur, chunk_sz, false, want_dspark_ctx,
                          canvas_pos, mm_feats_bf16, mm_map, stream, params.on_quantum_yield,
-                         params.should_cancel, err_out, params.return_prompt_logprobs,
+                         params.should_cancel, err_out, false,
                          params.return_prompt_logprobs ? &out.prompt_logprobs : nullptr,
                          params.prompt_top_logprobs, &has_prev_norm, &prev_norm_bf16, nullptr))
         return false;
@@ -3080,7 +3102,7 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     if (!prefill_range(bank, prompt_ids, cur, total - cur, chunk_sz, params.max_tokens > 0u,
                        want_dspark_ctx, canvas_pos, mm_feats_bf16, mm_map, stream,
                        params.on_quantum_yield, params.should_cancel, err_out,
-                       params.return_prompt_logprobs,
+                       false,
                        params.return_prompt_logprobs ? &out.prompt_logprobs : nullptr,
                        params.prompt_top_logprobs, &has_prev_norm, &prev_norm_bf16,
                        params.return_logprobs ? &last_lse : nullptr))
@@ -3823,7 +3845,7 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
                        eff_chunk, is_final && st.params.max_tokens > 0u, st.want_dspark_ctx,
                        st.prep.has_canvas_pos ? &st.prep.canvas_pos : nullptr, st.d_mm_feats,
                        st.prep.mm_map.empty() ? nullptr : &st.prep.mm_map, stream, nullptr,
-                       st.params.should_cancel, err_out, st.params.return_prompt_logprobs,
+                       st.params.should_cancel, err_out, false,
                        st.params.return_prompt_logprobs ? &st.out.prompt_logprobs : nullptr,
                        st.params.prompt_top_logprobs, &st.has_prev_chunk_norm,
                        &st.prev_chunk_last_norm_bf16,

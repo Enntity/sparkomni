@@ -170,7 +170,7 @@ class MiniCpmoEngine {
   static constexpr std::uint32_t kMaxAttnSplits = 48u;
   static constexpr std::uint32_t kNumGdnLayers = 30u;
   static constexpr std::uint32_t kNumFullLayers = 10u;
-  static constexpr std::uint32_t kMaxSparseSelBlks = 1024u;  // 1,024 * 8 = 8,192 exact+MC tokens
+  static constexpr std::uint32_t kMaxSparseSelBlks = 2048u;  // up to 2,048 * 8 = 16,384 exact tokens
   static constexpr std::uint32_t kSmq2MaxBlks = 32768u;      // 32,768 * 8 = 262,144 tokens
 
   /// CPU-decoded multimodal media attachments (safe to build concurrently on HTTP threads).
@@ -430,6 +430,7 @@ class MiniCpmoEngine {
     // Persistent incremental FP8 KV shadow + Q2_g32 / K_mean4 SMQ2-8 index (O(L) long-ctx attention)
     void* d_fp8_kv_slab{nullptr};
     std::uint32_t fp8_valid_len{0};
+    std::uint32_t quest_valid_len{0};
     AttnFp8BankLayerView fp8_layers[kNumFullLayers]{};
 
     void* d_gdn_slab{nullptr};
