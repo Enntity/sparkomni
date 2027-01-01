@@ -2,6 +2,7 @@
 #include "minicpmo.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2646,10 +2647,12 @@ std::uint32_t MiniCpmoEngine::sample_from_topk(const TopKEntry* row_topk,
                                                const std::vector<std::uint32_t>& gen_history,
                                                const MiniCpmoToolChoiceState* tc_state,
                                                bool in_thinking,
-                                               std::uint64_t& rng_state) const {
+                                               std::uint64_t& rng_state,
+                                               bool suppress_stop) const {
   std::vector<std::pair<float, std::uint32_t>> cands;
   cands.reserve(kTopKCap);
   const bool suppress_stop_for_min =
+      suppress_stop ||
       (!params.ignore_eos && params.min_tokens > 0u && gen_history.size() < params.min_tokens);
   for (std::uint32_t i = 0u; i < kTopKCap; ++i) {
     float v = row_topk[i].val;
@@ -3104,6 +3107,7 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
       params.raw_completion ? inkling::ToolChoiceMode::Auto : params.tool_choice_mode,
       params.forced_tool_name, tok_, eff_start_thinking, params.skip_thinking);
   bool in_thinking = eff_start_thinking;
+  bool forced_think_close = false;
   std::uint32_t think_toks = 0u;
   bool hit_stop = false;
   bool cancelled = false;
@@ -3128,6 +3132,15 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
       return false;
     }
     std::string piece = tok_.decode_token(tok_id, false);
+    if (forced_think_close && !in_thinking && tok_id != tok_.think_close_id() &&
+        !tok_.is_stop_id(tok_id)) {
+      for (unsigned char ch : piece) {
+        if (!std::isspace(ch)) {
+          forced_think_close = false;
+          break;
+        }
+      }
+    }
     const std::size_t prev_len = out.raw_output.size();
     out.raw_output += piece;
     const bool matched_stop =
@@ -3196,7 +3209,9 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
       max_k = std::min(max_k, rem_th);
     }
     const bool min_tok_blocking =
-        (!params.ignore_eos && params.min_tokens > 0u && out.generated_ids.size() < params.min_tokens);
+        (!params.ignore_eos &&
+         ((params.min_tokens > 0u && out.generated_ids.size() < params.min_tokens) ||
+          forced_think_close));
 
     if (can_spec && !min_tok_blocking && max_k >= 3u) {
       std::uint32_t block[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
@@ -3293,10 +3308,12 @@ bool MiniCpmoEngine::generate_ids(const std::vector<std::uint32_t>& prompt_ids,
     if (!params.raw_completion && in_thinking && params.thinking_token_budget > 0u &&
         think_toks >= params.thinking_token_budget) {
       next_tok = tok_.think_close_id();
+      forced_think_close = true;
     } else if (tc_state.next_forced_token(forced)) {
       next_tok = forced;
     } else {
-      next_tok = sample_from_topk(hp->topk, params, out.generated_ids, &tc_state, in_thinking, rng);
+      next_tok = sample_from_topk(hp->topk, params, out.generated_ids, &tc_state, in_thinking, rng,
+                                  !params.ignore_eos && forced_think_close);
       next_tok = tc_state.intercept_sampled_token(next_tok, in_thinking);
     }
     TokenLogprob step_lp;
@@ -3663,6 +3680,15 @@ bool MiniCpmoEngine::emit_active_token(ActiveGenState& st, std::uint32_t tok_id,
     return false;
   }
   std::string piece = tok_.decode_token(tok_id, false);
+  if (st.forced_think_close && !st.in_thinking && tok_id != tok_.think_close_id() &&
+      !tok_.is_stop_id(tok_id)) {
+    for (unsigned char ch : piece) {
+      if (!std::isspace(ch)) {
+        st.forced_think_close = false;
+        break;
+      }
+    }
+  }
   const std::size_t prev_len = st.out.raw_output.size();
   st.out.raw_output += piece;
   const bool matched_stop =
@@ -3837,6 +3863,7 @@ bool MiniCpmoEngine::step_active_prefill(ActiveGenState& st, std::uint32_t chunk
       st.params.raw_completion ? inkling::ToolChoiceMode::Auto : st.params.tool_choice_mode,
       st.params.forced_tool_name, tok_, eff_start_thinking, st.params.skip_thinking);
   st.in_thinking = eff_start_thinking;
+  st.forced_think_close = false;
   st.think_toks = 0u;
   st.copy_drafter.reset(st.prep.prompt_ids);
   st.can_spec = dspark_.loaded() && !st.params.disable_dspark && !st.params.return_logprobs &&
@@ -3902,8 +3929,9 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
     max_k = std::min(max_k, rem_th);
   }
   const bool min_tok_blocking =
-      (!st.params.ignore_eos && st.params.min_tokens > 0u &&
-       st.out.generated_ids.size() < st.params.min_tokens);
+      (!st.params.ignore_eos &&
+       ((st.params.min_tokens > 0u && st.out.generated_ids.size() < st.params.min_tokens) ||
+        st.forced_think_close));
 
   if (st.can_spec && !min_tok_blocking && max_k >= 3u) {
     std::uint32_t block[MiniCpmoDsparkDrafter::kVerifyBlockSize]{};
@@ -3997,11 +4025,13 @@ bool MiniCpmoEngine::step_active_decode_single(ActiveGenState& st, void* stream,
   if (!st.params.raw_completion && st.in_thinking && st.params.thinking_token_budget > 0u &&
       st.think_toks >= st.params.thinking_token_budget) {
     st.next_tok = tok_.think_close_id();
+    st.forced_think_close = true;
   } else if (st.tc_state->next_forced_token(forced)) {
     st.next_tok = forced;
   } else {
     st.next_tok = sample_from_topk(hp->topk, st.params, st.out.generated_ids, st.tc_state.get(),
-                                   st.in_thinking, st.rng);
+                                   st.in_thinking, st.rng,
+                                   !st.params.ignore_eos && st.forced_think_close);
     st.next_tok = st.tc_state->intercept_sampled_token(st.next_tok, st.in_thinking);
   }
   TokenLogprob step_lp;
@@ -4041,8 +4071,9 @@ bool MiniCpmoEngine::step_active_decode_batched(ActiveGenState** batch, std::uin
     toks[r] = st->next_tok;
     std::uint32_t s_id =
         st->tc_state ? st->tc_state->step_suppress_token(st->in_thinking) : 0xFFFFFFFFu;
-    if (s_id == 0xFFFFFFFFu && !st->params.ignore_eos && st->params.min_tokens > 0u &&
-        st->out.generated_ids.size() < st->params.min_tokens) {
+    if (s_id == 0xFFFFFFFFu && !st->params.ignore_eos &&
+        ((st->params.min_tokens > 0u && st->out.generated_ids.size() < st->params.min_tokens) ||
+         st->forced_think_close)) {
       s_id = tok_.im_end_id();
     }
     supps[r] = s_id;
@@ -4070,11 +4101,13 @@ bool MiniCpmoEngine::step_active_decode_batched(ActiveGenState** batch, std::uin
     if (!st->params.raw_completion && st->in_thinking && st->params.thinking_token_budget > 0u &&
         st->think_toks >= st->params.thinking_token_budget) {
       st->next_tok = tok_.think_close_id();
+      st->forced_think_close = true;
     } else if (st->tc_state && st->tc_state->next_forced_token(forced)) {
       st->next_tok = forced;
     } else {
       st->next_tok = sample_from_topk(row_topk, st->params, st->out.generated_ids,
-                                      st->tc_state.get(), st->in_thinking, st->rng);
+                                      st->tc_state.get(), st->in_thinking, st->rng,
+                                      !st->params.ignore_eos && st->forced_think_close);
       if (st->tc_state) {
         st->next_tok = st->tc_state->intercept_sampled_token(st->next_tok, st->in_thinking);
       }

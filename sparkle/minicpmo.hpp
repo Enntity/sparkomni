@@ -219,6 +219,7 @@ class MiniCpmoEngine {
     std::unique_ptr<MiniCpmoToolChoiceState> tc_state;
     DualSamCopyDrafter copy_drafter;
     bool in_thinking{false};
+    bool forced_think_close{false};
     std::uint32_t think_toks{0};
     bool hit_stop{false};
     bool cancelled{false};
@@ -487,7 +488,8 @@ class MiniCpmoEngine {
   std::uint32_t sample_from_topk(const TopKEntry* row_topk, const GenerateParams& params,
                                  const std::vector<std::uint32_t>& gen_history,
                                  const MiniCpmoToolChoiceState* tc_state, bool in_thinking,
-                                 std::uint64_t& rng_state) const;
+                                 std::uint64_t& rng_state,
+                                 bool suppress_stop = false) const;
 
   MiniCpmoConfig cfg_{};
   MiniCpmoTokenizer tok_{};

@@ -2010,11 +2010,13 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload,
     explicit_thinking = v->bval;
     params.enable_thinking = v->bval;
   }
+  const JVal* kw_obj = nullptr;
   if (const auto* kw = root.get("chat_template_kwargs"); kw && kw->kind != JVal::Null) {
     if (kw->kind != JVal::Object) {
       err_out = "Field 'chat_template_kwargs' must be an object";
       return false;
     }
+    kw_obj = kw;
     const JVal* et = kw->get("enable_thinking");
     if (!et) et = kw->get("thinking");
     if (et && et->kind != JVal::Null) {
@@ -2027,7 +2029,11 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload,
       params.enable_thinking = et->bval;
     }
   }
-  if (const auto* re = root.get("reasoning_effort"); re && re->kind != JVal::Null) {
+  const JVal* re = root.get("reasoning_effort");
+  if ((!re || re->kind == JVal::Null) && kw_obj) {
+    re = kw_obj->get("reasoning_effort");
+  }
+  if (re && re->kind != JVal::Null) {
     if (re->kind != JVal::String) {
       err_out = "Field 'reasoning_effort' must be a string";
       return false;
@@ -2038,12 +2044,26 @@ bool parse_chat_job(bool raw_prompt, bool warm_only, std::string_view payload,
       params.thinking_token_budget = 0u;
     } else if (eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh") {
       // MiniCPM-o 5.5 uses binary thinking (<think> on/off) with no native effort token.
-      // Do not impose an artificial hard </think> token guillotine that can truncate
-      // in-progress answers or trigger empty visible replies; callers wanting a hard cap
-      // can pass explicit `thinking_token_budget`.
+      // Map effort tiers to generous safety budgets that allow ordinary reasoning to finish
+      // naturally while preventing runaway thinking loops from exhausting max_tokens;
+      // callers wanting a specific cap can pass explicit `thinking_token_budget`.
       if (!has_explicit_thinking || explicit_thinking) {
         params.enable_thinking = true;
-        params.thinking_token_budget = 0u;
+        if (eff == "low") {
+          params.thinking_token_budget =
+              (params.max_tokens >= 1024u)
+                  ? std::min<std::uint32_t>(4096u, (params.max_tokens * 3u) / 4u)
+                  : 4096u;
+        } else if (eff == "medium") {
+          params.thinking_token_budget =
+              (params.max_tokens >= 1024u)
+                  ? std::min<std::uint32_t>(8192u, (params.max_tokens * 3u) / 4u)
+                  : 8192u;
+        } else if (eff == "high") {
+          params.thinking_token_budget = 16384u;
+        } else {
+          params.thinking_token_budget = 0u;
+        }
       }
     } else if (eff != "default") {
       err_out = "Unsupported reasoning_effort: '" + re->sval +
